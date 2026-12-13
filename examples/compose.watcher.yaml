@@ -2,9 +2,7 @@ name: netbird-watcher
 
 services:
   watcher:
-    image: ${WATCHER_IMAGE:-netbird-watcher:local}
-    build:
-      context: ..
+    image: "${WATCHER_IMAGE:-ghcr.io/scartzz/netbird-watcher:0.1.1}"
     restart: unless-stopped
     stop_grace_period: 30s
     read_only: true
@@ -13,8 +11,8 @@ services:
     environment:
       NETBIRD_MANAGEMENT_URL: "https://netbird.example.org"
       NETBIRD_API_TOKEN: "${NETBIRD_API_TOKEN:?set NETBIRD_API_TOKEN}"
-      DASHBOARD_DOMAIN: "fleet.proxy.example.org"
-      DASHBOARD_AUTH_MODE: "sso"
+      # DASHBOARD_DOMAIN: "fleet.proxy.example.org"
+      # DASHBOARD_AUTH_MODE: "sso"
       LOG_FORMAT: "json"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro

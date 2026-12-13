@@ -42,11 +42,9 @@ When two installations claim the same app domain, the existing verified owner re
 
 The NetBird installation determines the available API throughput and capacity for peers and proxy services.
 
-## Acceptance testing
+## Verify fleet isolation
 
 Run two Docker engines in the same test account with identically named bridges and different CIDRs. Each should publish its own apps and dashboard. An IP change or a Watcher failure should leave the other installation working. A forced CIDR or domain conflict should be visible and block the competing publication.
-
-Fleet acceptance testing includes a simulation of 300 independent instances. It exercises simultaneous starts, retries after `429`, delayed write confirmations, and the priority given to deletions.
 
 ## Shared dashboard
 
@@ -70,6 +68,6 @@ Before reconciliation, the host verifies the pinned service ID, the cluster, the
 
 For fault tolerance, have at least three Watchers available during initial setup. A single Watcher works with one vote. A fleet initialized with one or two voters can display additional Watchers, while its initial set of voters remains fixed. If the fleet loses its majority, app reconciliation continues independently. Removing a single Watcher preserves the fleet domain, shared NetBird objects, and voting group.
 
-### Fleet dashboard acceptance testing
+### Verify dashboard failover
 
 Use at least three Watchers and a test proxy service. Check direct access attempts by nonmembers, incorrect certificate fingerprints, a lost voter, a new election after host failure, status for previously unknown peers, and a stable URL throughout. The software tests use local TLS connections and simulate filter, election, and proxy responses.

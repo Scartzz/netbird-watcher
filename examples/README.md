@@ -1,23 +1,22 @@
 # Docker Compose example
 
-This example contains two separate projects. `netbird-watcher` runs the Watcher and its integrated NetBird agent. `demo` runs a sample web application. The Watcher uses the application's labels to attach the container to its automatically managed bridge. The application and dashboard are reachable through their NetBird domains. Neither Compose project publishes host ports.
+The `netbird-watcher` Compose project runs the Watcher and its integrated NetBird agent. The separate `demo` project runs a web application. The Watcher attaches the app to its managed Docker bridge and publishes it as a public HTTPS route without proxy authentication or host port mappings.
 
 The operations guide also shows how to publish standalone services and configure their ports. [HTTPS example](../OPERATIONS.md#https-with-netbird-labels) · [TLS passthrough example](../OPERATIONS.md#tls-passthrough) · [TCP example for SSH](../OPERATIONS.md#raw-tcp-publication) · [UDP example for a game server](../OPERATIONS.md#raw-udp-publication)
 
 ## Configuration
 
-Run the following commands on your Linux Docker host from the repository's `examples` directory. Use an existing NetBird account with two available proxy domains, matching DNS records, and working SSO. The Watcher looks up the proxy cluster for each domain through the NetBird API.
+Run the following commands on your Linux Docker host from the repository's `examples` directory. The Watcher uses the public GHCR image by default, which Docker can pull without a registry login. [Container package](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
 
-Set the management URL and `DASHBOARD_DOMAIN` in the `environment` block in `compose.watcher.yaml`. Watchers configured with the same domain appear in a shared fleet dashboard. With the defaults in this example, anyone authorized in the NetBird account can access the dashboard after SSO sign-in. Set `DASHBOARD_AUTH_GROUP_IDS` to restrict access to specific SSO groups. Leave the domain variable unset to disable the dashboard. Set the demo application's domain in its `Host()` label in `compose.app.yaml`.
+Set `NETBIRD_MANAGEMENT_URL` in `compose.watcher.yaml`. Use a domain served by your NetBird Reverse Proxy with matching DNS records in the demo's `netbird.https.web.domain` label in `compose.app.yaml`. The Watcher finds the proxy cluster through the NetBird API.
 
-To declare the demo's HTTPS route directly with SSO, use these runtime variables in place of its Traefik labels. Apply the Compose configuration to update the container.
+To declare the same public route through runtime variables, use this block in place of the demo's labels. Apply the Compose configuration to update the container.
 
 ```yaml
 environment:
-  NETBIRD_WATCHER_LABEL__NETBIRD__HTTPS__WEB__DOMAIN: "demo.example.net"
+  NETBIRD_WATCHER_LABEL__NETBIRD__HTTPS__WEB__DOMAIN: "app.proxy.example.org"
   NETBIRD_WATCHER_LABEL__NETBIRD__HTTPS__WEB__TARGET_PORT: "80"
   NETBIRD_WATCHER_LABEL__NETBIRD__HTTPS__WEB__TARGET_SCHEME: "http"
-  NETBIRD_WATCHER_LABEL__NETBIRD__HTTPS__WEB__ACCESS: "sso"
 ```
 
 For a standalone Coolify database, set the runtime variables on the database resource. [Variable encoding and database example](../OPERATIONS.md#routing-with-environment-variables)
@@ -31,15 +30,19 @@ The example mounts the local Docker socket at `/var/run/docker.sock`. On a stand
 ## Startup and status
 
 ```sh
-docker compose -f compose.watcher.yaml up -d --build
+docker compose -f compose.watcher.yaml up -d --pull always
 docker compose -f compose.watcher.yaml logs --tail 50 watcher
 docker compose -f compose.watcher.yaml exec watcher netbird-watcher status
 docker compose -f compose.app.yaml up -d
 ```
 
-Check the public demo domain and open the dashboard as an authorized user. To remove the demo application, run `docker compose -f compose.app.yaml down`. The running Watcher reconciles the application's routes. Back up both Watcher volumes together to preserve the NetBird identity and ownership records. For permanent removal, follow the cleanup procedure. [Operational commands](../OPERATIONS.md#operational-commands)
+Open the public demo domain in a browser. To remove the demo application, run `docker compose -f compose.app.yaml down`. The running Watcher reconciles the application's routes. Back up both Watcher volumes together to preserve the NetBird identity and ownership records. For permanent removal, follow the cleanup procedure. [Operational commands](../OPERATIONS.md#operational-commands)
 
 The container health check uses `status` to confirm that the local process responds. Use `status --ready` for an exit code that also reflects routing readiness.
+
+## Optional fleet dashboard
+
+Set `DASHBOARD_DOMAIN` to a separate proxy domain and choose a dashboard authentication mode. Watchers that share the same domain form one dashboard fleet. For NetBird sign-in, set `DASHBOARD_AUTH_MODE: "sso"` and optionally restrict access using `DASHBOARD_AUTH_GROUP_IDS`. [Dashboard access](../DASHBOARD.md#access)
 
 ## Networking
 

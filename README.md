@@ -30,16 +30,15 @@ You need a Linux Docker host with Compose, a NetBird account with a running Reve
 
 ### 1. Start the Watcher
 
-Clone this repository and open `examples/compose.watcher.yaml`. Set `NETBIRD_MANAGEMENT_URL` and, if you want the dashboard, `DASHBOARD_DOMAIN`. Supply `NETBIRD_API_TOKEN` through the deployment environment. Authenticate Docker with GHCR if the package is private. [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
+Clone this repository and set `NETBIRD_MANAGEMENT_URL` in `examples/compose.watcher.yaml`. Supply `NETBIRD_API_TOKEN` through the deployment environment. Compose pulls the public image from GitHub Container Registry without a registry login. [Container package](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
 
 ```sh
-WATCHER_IMAGE=ghcr.io/scartzz/netbird-watcher:0.1.1 \
-  docker compose -f examples/compose.watcher.yaml up -d --no-build --pull always
+docker compose -f examples/compose.watcher.yaml up -d --pull always
 
 docker compose -f examples/compose.watcher.yaml exec watcher netbird-watcher status
 ```
 
-The Watcher registers its embedded NetBird peer and allocates its ingress bridge. The example uses SSO for the dashboard. The Docker socket grants privileged access to the host. [Deployment example](examples/README.md) · [Docker access and required API permissions](OPERATIONS.md)
+The Watcher registers its embedded NetBird peer and allocates its ingress bridge. To enable the fleet dashboard, set `DASHBOARD_DOMAIN` and configure dashboard access. The Docker socket grants privileged access to the host. [Deployment example](examples/README.md) · [Docker access and required API permissions](OPERATIONS.md)
 
 ### 2. Publish a service
 
@@ -53,10 +52,9 @@ services:
       netbird.https.web.domain: "app.example.com"
       netbird.https.web.target_port: "80"
       netbird.https.web.target_scheme: "http"
-      netbird.https.web.access: "sso"
 ```
 
-Omit `access` to publish a compatible route publicly. For an app with existing Coolify labels, see [Traefik compatibility](TRAEFIK-COMPATIBILITY.md). For a Coolify database or a service configured through runtime variables, see [environment-based routing](OPERATIONS.md#routing-with-environment-variables).
+Visitors can open the configured domain over HTTPS without signing in. For existing Coolify labels or routes configured through runtime variables, see the routing guides. [Traefik compatibility](TRAEFIK-COMPATIBILITY.md) · [Environment-based routing](OPERATIONS.md#routing-with-environment-variables)
 
 ## How it works
 
@@ -82,11 +80,10 @@ The Watcher publishes selected Docker IPs as individual `/32` resources. It stor
 | [Dashboard](DASHBOARD.md) | Fleet navigation, access, and the shared dashboard service |
 | [Fleet operation](FLEET.md) | Automatic subnet allocation, ownership boundaries, and shared dashboards |
 | [Label configuration prompt](NETBIRD-LABELS-AGENT.md) | Generate direct labels or translate an existing Traefik deployment |
-| [NetBird feature requests](NETBIRD-FEATURE-REQUESTS.md) | Current compatibility gaps and proposed upstream improvements |
 
 ## Build and contribute
 
-Run the checks with the pinned Rust toolchain. The test suite uses local fixtures and mocks. [Integration acceptance criteria](PLAN.md#acceptance-criteria)
+Run the checks with the pinned Rust toolchain. The test suite uses local fixtures and mocks.
 
 ```sh
 cargo +1.93.0 fmt --all -- --check

@@ -28,7 +28,7 @@ The Compose example mounts `/var/run/docker.sock`. The Watcher image starts as U
 
 The first time it successfully verifies the account, the Watcher generates an installation ID and saves it in SQLite. The same state volume preserves the ID across redeployments. The Watcher identifies its own container using the default Docker hostname and the role label on the image. [Fleet state and ownership](FLEET.md#addressing-and-ownership)
 
-The Watcher resolves the proxy cluster for each app domain and the dashboard domain using the NetBird domain and cluster catalogs. Built-in cluster domains take priority. More than one matching built-in base domain blocks publication because the cluster assignment is ambiguous. If no built-in domain matches, the longest matching verified custom base domain supplies the cluster. Before activating the service, the Watcher compares that assignment with `proxy_cluster` in the response. Existing services keep their saved NetBird assignment. A mismatch blocks publication and appears as a conflict. If NetBird also refuses to disable an active service, the Watcher pauses its own peer. The pause affects all routes for that Watcher until the conflict is resolved. [NetBird custom domains](https://docs.netbird.io/manage/reverse-proxy/custom-domains) · [NetBird feature requests](NETBIRD-FEATURE-REQUESTS.md)
+The Watcher resolves the proxy cluster for each app domain and the dashboard domain using the NetBird domain and cluster catalogs. Built-in cluster domains take priority. More than one matching built-in base domain blocks publication because the cluster assignment is ambiguous. If no built-in domain matches, the longest matching verified custom base domain supplies the cluster. Before activating the service, the Watcher compares that assignment with `proxy_cluster` in the response. Existing services keep their saved NetBird assignment. A mismatch blocks publication and appears as a conflict. If NetBird also refuses to disable an active service, the Watcher pauses its own peer. The pause affects all routes for that Watcher until the conflict is resolved. [NetBird custom domains](https://docs.netbird.io/manage/reverse-proxy/custom-domains)
 
 The Watcher reads the domain's access method from `netbird.access` and `netbird.groups`. Use `netbird.http.routers.<router>.*` for router-specific settings. The same keys can be supplied as environment variables on the app container. Compatible app routes without a NetBird authentication declaration are `public`. The `sso` mode enables NetBird SSO with optional user groups. The `private` mode requires peer groups and a cluster with the `Private` capability. Invalid groups or missing cluster capabilities block the affected publication.
 
@@ -119,7 +119,7 @@ By default, the Watcher provides a static error page for declared HTTPS routes t
 
 The page briefly describes the problem in English and omits internal error details. The Watcher prefers healthy replicas and switches back to the application as soon as an eligible backend is available. The application still controls the status and content of its HTTP responses. The Watcher considers a running container without a Docker health check ready.
 
-Publishing an error page safely requires a route declaration, confirmed domain ownership, and a known access policy. Delivery also depends on the availability of the NetBird API and proxy cluster. If NetBird can accept the request, its built-in error handling applies. Configurable error pages for failures within the proxy are covered by a separate feature request. [NetBird feature request for HTTP error pages](NETBIRD-FEATURE-REQUESTS.md#13-configurable-native-http-error-pages)
+Publishing an error page safely requires a route declaration, confirmed domain ownership, and a known access policy. Delivery also depends on the availability of the NetBird API and proxy cluster. NetBird's built-in error handling covers failures within the proxy.
 
 ## TLS passthrough
 
@@ -157,7 +157,7 @@ volumes:
 
 For public clients, use a publicly trusted certificate that is renewed externally, for example through Let's Encrypt. A self-signed certificate works for clients that explicitly trust it. Use your existing certificate management for issuance, renewal, and ACME challenges, including DNS-01 credentials and challenge ports. The TLS error page requires readable certificate files that are valid for the domain. The page is an HTTPS response for HTTP clients connecting to that TLS entry point. [Let's Encrypt challenge types](https://letsencrypt.org/docs/challenge-types/) · [NetBird port sharing](https://docs.netbird.io/manage/reverse-proxy#how-services-share-ports)
 
-The Watcher switches targets during reconciliation. If a connection fails only when the NetBird proxy dials the backend, immediate failover requires a secondary target within the proxy itself. [NetBird feature request for a secondary TLS target](NETBIRD-FEATURE-REQUESTS.md#14-secondary-backend-for-a-tls-passthrough-sni-route)
+The Watcher switches targets during reconciliation. A connection failure seen only by the NetBird proxy does not trigger an immediate target switch.
 
 ## Raw TCP publication
 
@@ -178,7 +178,7 @@ If the TCP target port supports and expects PROXY Protocol v2, set `netbird.tcp.
 
 After redeployment, the target follows the container's current Docker IP. The Watcher uses the same `/32` host resource for that IP across web, TCP, and UDP services. Domains or listen ports already in use by another owner cause a conflict. The existing owner retains control of the service.
 
-Before deleting a TCP service, the Watcher blocks IPv4 and IPv6 access and verifies the block through the Management API. Affected NetBird versions can leave the old TCP listener open until the proxy restarts. The Management API confirms that it saved the block. It provides no per-proxy confirmation that every instance has applied it. Use a dedicated port for raw TCP services because the TCP fallback also accepts connections without a matching TLS route. [NetBird feature requests](NETBIRD-FEATURE-REQUESTS.md#11-remove-the-tcp-fallback-when-a-service-is-disabled-or-deleted) · [NetBird port sharing](https://docs.netbird.io/manage/reverse-proxy#how-services-share-ports)
+Before deleting a TCP service, the Watcher blocks IPv4 and IPv6 access and verifies the block through the Management API. Affected NetBird versions can leave the old TCP listener open until the proxy restarts. The Management API confirms that it saved the block. It provides no per-proxy confirmation that every instance has applied it. Use a dedicated port for raw TCP services because the TCP fallback also accepts connections without a matching TLS route. [NetBird port sharing](https://docs.netbird.io/manage/reverse-proxy#how-services-share-ports)
 
 ```sh
 ssh -p 2222 git@git-ssh.example.net

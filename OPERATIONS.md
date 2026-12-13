@@ -51,10 +51,6 @@ The Watcher saves the one-time setup key in SQLite before using it. The key is v
 
 The Compose example mounts one persistent volume at `/var/lib/netbird`. The NetBird agent stores its state at the root of this volume. The Watcher stores its SQLite database, dashboard credentials, and local Unix sockets under `/var/lib/netbird/watcher`.
 
-### Consolidate existing state volumes
-
-If your installation uses a separate `watcher-state` volume, stop the Watcher and retain the existing `agent-state` volume. Copy the contents of `watcher-state` into the `watcher/` subdirectory of `agent-state`, preserving file permissions. Start the updated Compose service with that same `agent-state` volume. Keep the original `watcher-state` volume as a backup until you verify that the Watcher resumes with the same installation ID and peer.
-
 ## Routing with environment variables
 
 You can express any supported NetBird or Traefik routing label as a runtime environment variable on the target container. This includes named HTTPS targets and existing Traefik router, service, and middleware definitions. Use the same values. In Compose, add the variables under `services.<service>.environment`. For a native Coolify database, set them in the database resource's runtime environment and redeploy it. The Watcher reads the variables from the running container.

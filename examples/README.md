@@ -21,7 +21,7 @@ environment:
 
 For a standalone Coolify database, set the runtime variables on the database resource. [Variable encoding and database example](../OPERATIONS.md#routing-with-environment-variables)
 
-The `agent-state` volume holds the NetBird agent profile and the Watcher's SQLite database. The Watcher stores its installation ID under `/var/lib/netbird/watcher` and uses Docker's default hostname to identify the running container. [Existing installations](../OPERATIONS.md#consolidate-existing-state-volumes)
+The `agent-state` volume holds the NetBird agent profile and the Watcher's SQLite database. The Watcher stores its installation ID under `/var/lib/netbird/watcher` and uses Docker's default hostname to identify the running container.
 
 Set `NETBIRD_API_TOKEN` to the service account's PAT in your deployment environment. For local Compose commands you can export it from your current shell. The Watcher generates a one-time setup key through the NetBird API for initial enrollment and stores it in SQLite until it confirms the peer.
 

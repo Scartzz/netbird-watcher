@@ -1,0 +1,7 @@
+/target/
+**/.env
+**/.env.*
+**/*.local.yml
+**/*.local.yaml
+/examples/secrets/
+__pycache__/

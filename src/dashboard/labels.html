@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Label reference · NetBird Watcher</title>
+    <link rel="stylesheet" href="/assets/style.css">
+    <script defer src="/assets/labels.js"></script>
+  </head>
+  <body class="watcher-ui labels-page">
+    <a class="skip" href="#overview">Skip to the label reference</a>
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="brand-text">NetBird Watcher <small>Community project</small></span>
+      </a>
+      <nav aria-label="Fleet dashboard">
+        <a href="/"><span class="nav-icon overview-icon" aria-hidden="true"></span>Watchers</a>
+        <a href="/docs/labels" aria-current="page"><span class="nav-icon activity-icon" aria-hidden="true"></span>Label reference</a>
+      </nav>
+    </aside>
+    <main class="labels-main">
+      <section id="overview" aria-labelledby="labels-title" tabindex="-1">
+        <div class="labels-hero">
+          <div>
+            <h1 id="labels-title">Label reference</h1>
+            <p>Find Docker labels and copy Compose examples.</p>
+          </div>
+          <a class="docs-download" href="/docs/agent.md" download>Download agent Markdown</a>
+        </div>
+        <div id="labels-tools" hidden>
+          <nav class="labels-protocols" aria-label="Service types">
+            <a href="#https"><strong>HTTPS</strong><span>HTTP proxy</span></a>
+            <a href="#tls"><strong>TLS</strong><span>Passthrough</span></a>
+            <a href="#tcp"><strong>TCP</strong><span>Raw stream</span></a>
+            <a href="#udp"><strong>UDP</strong><span>Datagrams</span></a>
+          </nav>
+          <div class="labels-tools">
+            <nav aria-label="Related documentation">
+              <a id="labels-filters-nav" href="#connection-filters" hidden>Connection filters</a>
+              <a href="#coolify-traefik">Coolify / Traefik</a>
+            </nav>
+            <div class="labels-search">
+              <label for="labels-query">Search labels</label>
+              <input id="labels-query" type="search" placeholder="Name, label key, or description" autocomplete="off" spellcheck="false" aria-describedby="labels-result-count">
+              <p id="labels-result-count" role="status"></p>
+            </div>
+          </div>
+        </div>
+        <p id="labels-loading" class="muted" role="status">Loading label reference…</p>
+        <noscript><p class="muted">The Markdown reference is available below.</p></noscript>
+        <div id="labels-empty" class="panel labels-empty" hidden>
+          <h2>No matching labels</h2>
+          <p>Try a protocol, a label suffix such as <code>target_port</code>, or a more general term.</p>
+          <button type="button" id="labels-clear">Clear search</button>
+        </div>
+        <div id="labels-content" class="labels-content"></div>
+        <details id="labels-fallback" class="label-docs">
+          <summary>Markdown reference</summary>
+          <pre id="labels-source"><!-- labels markdown --></pre>
+        </details>
+      </section>
+      <footer class="labels-footer">NetBird Watcher is an independent community project.</footer>
+    </main>
+  </body>
+</html>

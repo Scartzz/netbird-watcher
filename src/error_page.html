@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · NetBird Watcher</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.55 system-ui, sans-serif;
+      background: #17191e;
+      color: #f0f0f2;
+    }
+    body {
+      display: grid;
+      min-height: 100vh;
+      min-height: 100svh;
+      margin: 0;
+      padding: 1.25rem;
+      box-sizing: border-box;
+      place-items: center;
+    }
+    main {
+      width: min(100%, 34rem);
+      padding: clamp(1.35rem, 5vw, 2.5rem);
+      box-sizing: border-box;
+      border: 1px solid #3c414c;
+      border-top: 3px solid #ff9a68;
+      border-radius: .75rem;
+      background: #20232a;
+    }
+    h1 { margin: .55rem 0 .45rem; font-size: clamp(1.65rem, 5vw, 2.2rem); line-height: 1.15; }
+    p { margin: 0; color: #c1c5ce; }
+    .code { color: #ffae83; font-size: .9rem; font-weight: 650; }
+    footer { margin-top: 1.6rem; color: #b6bbc5; font-size: .82rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="code">HTTP {{status}}</p>
+    <h1>{{title}}</h1>
+    <p>{{description}}</p>
+    <footer>NetBird Watcher</footer>
+  </main>
+</body>
+</html>

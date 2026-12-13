@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Watcher fleet · NetBird Watcher</title>
+    <link rel="stylesheet" href="/assets/style.css">
+    <script defer src="/assets/fleet.js"></script>
+  </head>
+  <body class="watcher-ui fleet-page">
+    <a class="skip" href="#overview">Skip to watchers</a>
+    <aside class="sidebar">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="brand-text">NetBird Watcher <small>Community project</small></span>
+      </a>
+      <nav aria-label="Fleet dashboard">
+        <a href="/" aria-current="page"><span class="nav-icon overview-icon" aria-hidden="true"></span>Watchers</a>
+        <a href="/docs/labels"><span class="nav-icon activity-icon" aria-hidden="true"></span>Label reference</a>
+      </nav>
+    </aside>
+    <main>
+      <section id="overview" aria-labelledby="fleet-title" tabindex="-1">
+        <header class="section-header page-heading">
+          <div>
+            <h1 id="fleet-title">Watcher fleet</h1>
+            <p class="page-description">Find unreachable watchers and routes that need attention.</p>
+          </div>
+          <div class="page-status">
+            <p id="fleet-freshness" class="chip">Loading fleet</p>
+            <time id="fleet-updated" class="page-updated muted" hidden></time>
+          </div>
+        </header>
+        <noscript><p class="ui-notice">Enable JavaScript to load watcher status.</p></noscript>
+        <p id="fleet-notice" class="ui-notice" role="status" hidden></p>
+        <dl class="overview-grid fleet-stats">
+          <div><dt><span class="stat-dot" aria-hidden="true"></span>Registered</dt><dd id="fleet-total">—</dd></div>
+          <div><dt><span class="stat-dot" data-tone="good" aria-hidden="true"></span>Reachable</dt><dd id="fleet-reachable">—</dd></div>
+          <div><dt><span class="stat-dot" data-tone="warning" aria-hidden="true"></span>Stale snapshot</dt><dd id="fleet-stale">—</dd></div>
+          <div><dt><span class="stat-dot" data-tone="error" aria-hidden="true"></span>Unavailable</dt><dd id="fleet-unavailable">—</dd></div>
+        </dl>
+      </section>
+
+      <section id="watchers" class="fleet-directory" aria-labelledby="watchers-title">
+        <header class="section-header">
+          <h2 id="watchers-title">Watchers</h2>
+          <p id="fleet-count" class="muted" role="status"></p>
+        </header>
+        <div class="panel fleet-table" id="fleet-list" aria-busy="true">
+          <div class="filters fleet-filters">
+            <label for="fleet-search">Search watchers
+              <input id="fleet-search" type="search" placeholder="Name or watcher ID" autocomplete="off">
+            </label>
+            <label for="fleet-filter">Status
+              <select id="fleet-filter">
+                <option value="all">All statuses</option>
+                <option value="attention">Needs attention</option>
+                <option value="reachable">Reachable</option>
+                <option value="stale">Stale snapshot</option>
+                <option value="unavailable">Unavailable</option>
+              </select>
+            </label>
+            <button type="button" class="ui-button" id="fleet-refresh">Refresh</button>
+          </div>
+          <div id="fleet-empty" class="ui-empty">
+            <p id="fleet-empty-title">Loading watcher list…</p>
+            <p id="fleet-empty-detail" class="muted"></p>
+            <button type="button" class="ui-button" id="fleet-reset" hidden>Clear filters</button>
+          </div>
+          <table id="fleet-table-data" aria-labelledby="watchers-title" hidden>
+            <thead><tr><th scope="col">Watcher</th><th scope="col">Status</th><th scope="col">Last seen</th></tr></thead>
+            <tbody id="fleet-results"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

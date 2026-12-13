@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>NetBird Watcher</title>
+    <link rel="stylesheet" href="/assets/style.css">
+    <script defer src="/assets/dashboard.js"></script>
+  </head>
+  <body class="watcher-ui watcher-page">
+    <a class="skip" href="#overview">Skip to overview</a>
+    <aside class="sidebar">
+      <a class="brand" id="watcher-brand" href="#overview">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span class="brand-text">NetBird Watcher <small>Community project</small></span>
+      </a>
+      <nav id="dashboard-nav" aria-label="Dashboard">
+        <a href="#overview" aria-current="location"><span class="nav-icon overview-icon" aria-hidden="true"></span>Overview</a>
+        <a href="#routes"><span class="nav-icon routes-icon" aria-hidden="true"></span>Routes</a>
+        <a href="#peers"><span class="nav-icon peers-icon" aria-hidden="true"></span>Peers</a>
+        <a href="#activity"><span class="nav-icon activity-icon" aria-hidden="true"></span>Activity</a>
+        <a id="fleet-labels-link" href="/docs/labels" hidden><span class="nav-icon activity-icon" aria-hidden="true"></span>Label reference</a>
+      </nav>
+    </aside>
+    <main>
+      <section id="overview" aria-labelledby="overview-title" tabindex="-1">
+        <header class="section-header page-heading">
+          <div>
+            <a id="fleet-return" class="fleet-return" href="/" hidden>← All watchers</a>
+            <h1 id="overview-title">Watcher overview</h1>
+            <p class="watcher-identity" id="watcher-identity" hidden>Watcher <code id="watcher-id"></code></p>
+          </div>
+          <div class="page-status">
+            <p id="freshness" class="chip">Loading snapshot</p>
+            <time id="snapshot-updated" class="page-updated muted" hidden></time>
+            <button type="button" class="ui-button" id="snapshot-refresh">Refresh</button>
+          </div>
+        </header>
+        <noscript><p class="ui-notice">Enable JavaScript to load the watcher snapshot.</p></noscript>
+        <p id="snapshot-notice" class="ui-notice" role="status" hidden></p>
+        <dl class="overview-grid">
+          <div><dt><span class="stat-dot" data-tone="good"></span>Active routes</dt><dd id="count-active">—</dd></div>
+          <div><dt><span class="stat-dot" data-tone="warning"></span>Pending routes</dt><dd id="count-pending">—</dd></div>
+          <div><dt><span class="stat-dot" data-tone="neutral"></span>Rejected routes</dt><dd id="count-rejected">—</dd></div>
+          <div><dt><span class="stat-dot" data-tone="error"></span>Route errors</dt><dd id="count-errors">—</dd></div>
+        </dl>
+        <dl id="watcher-details" class="facts panel" hidden></dl>
+      </section>
+
+      <section id="routes" aria-labelledby="routes-title">
+        <div class="section-header">
+          <h2 id="routes-title">Routers and services</h2>
+          <p class="muted" id="route-count" role="status"></p>
+        </div>
+        <div class="panel">
+          <div class="filters action-filters">
+            <label for="route-search">Search routes
+              <input id="route-search" type="search" placeholder="Domain, project, router or service" autocomplete="off">
+            </label>
+            <label for="route-filter">Status
+              <select id="route-filter">
+                <option value="all">All routes</option>
+                <option value="active">Active</option>
+                <option value="pending">Pending</option>
+                <option value="rejected">Rejected</option>
+                <option value="errors">Error</option>
+                <option value="unknown">Unknown</option>
+              </select>
+            </label>
+            <button type="button" class="ui-button" id="route-reset" hidden>Clear filters</button>
+          </div>
+          <div class="route-columns" aria-hidden="true">
+            <span>Domain / router</span><span>Mode</span><span>Access</span><span>Status</span>
+          </div>
+          <div id="route-results" class="result-list"></div>
+        </div>
+      </section>
+
+      <section id="peers" aria-labelledby="peers-title">
+        <div class="section-header"><h2 id="peers-title">NetBird peers</h2></div>
+        <div class="panel">
+          <dl id="peer-details" class="facts" hidden></dl>
+          <div class="table-wrap watcher-data-table" role="region" aria-label="Peer list" tabindex="0">
+            <table aria-labelledby="peers-title">
+              <thead><tr><th scope="col">Peer</th><th scope="col">Overlay IP</th><th scope="col">Status</th><th scope="col">Connection</th></tr></thead>
+              <tbody id="peer-results"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="activity" aria-labelledby="activity-title">
+        <div class="section-header"><h2 id="activity-title">Activity</h2></div>
+        <div class="panel table-wrap watcher-data-table activity-table" role="region" aria-label="Activity list" tabindex="0">
+          <table aria-labelledby="activity-title">
+            <thead><tr><th scope="col">Time</th><th scope="col">Route</th><th scope="col">Action</th><th scope="col">Status</th><th scope="col">Details</th></tr></thead>
+            <tbody id="activity-results"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

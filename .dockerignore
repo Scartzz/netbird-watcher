@@ -1,0 +1,11 @@
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!TRAEFIK-COMPATIBILITY.md
+!NETBIRD-LABELS-AGENT.md
+!src/
+!src/**
+!packaging/
+!packaging/collect-rust-notices.py
+!Dockerfile

@@ -1,0 +1,12 @@
+name: demo
+
+services:
+  web:
+    image: traefik/whoami:v1.11.0
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.demo.rule: "Host(`app.proxy.example.org`)"
+      traefik.http.routers.demo.entrypoints: websecure
+      traefik.http.routers.demo.tls: "true"
+      traefik.http.routers.demo.service: demo
+      traefik.http.services.demo.loadbalancer.server.port: "80"

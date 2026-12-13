@@ -143,7 +143,7 @@ impl AuthConfig {
         }
         match mode {
             "public" if groups.is_empty() => Ok(Self::Public),
-            "sso" | "oidc" => Ok(Self::Sso(groups)),
+            "sso" => Ok(Self::Sso(groups)),
             "private" if !groups.is_empty() => Ok(Self::NetBirdOnly(groups)),
             "public" => Err("public_auth_does_not_accept_groups".into()),
             "private" => Err("explicit_auth_group_ids_required".into()),
@@ -229,7 +229,7 @@ impl Config {
     pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         ensure!(
             get("APP_AUTH_MODE").is_none() && get("APP_AUTH_GROUP_IDS").is_none(),
-            "replace APP_AUTH_MODE and APP_AUTH_GROUP_IDS with per-domain NetBird access labels before restarting"
+            "global application authentication settings are unsupported. Use per-domain NetBird access labels"
         );
         let var = |name, default: &str| get(name).unwrap_or_else(|| default.to_owned());
         let management_url = Url::parse(&var("NETBIRD_MANAGEMENT_URL", "https://api.netbird.io"))
@@ -259,7 +259,10 @@ impl Config {
         };
         let reserved_domain = domain(&dashboard_domain).ok();
         let dashboard = if get("DASHBOARD_DOMAIN_SUFFIX").is_some_and(|suffix| !suffix.is_empty()) {
-            Err("replace DASHBOARD_DOMAIN_SUFFIX with the shared DASHBOARD_DOMAIN".into())
+            Err(
+                "unsupported dashboard configuration. Set DASHBOARD_DOMAIN for the fleet dashboard"
+                    .into(),
+            )
         } else if let Some(domain) = reserved_domain.clone() {
             dashboard_options().map(|options| Some(options.for_domain(domain)))
         } else if dashboard_domain.is_empty() {
@@ -389,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_domain_is_shared_and_suffix_requires_migration() {
+    fn dashboard_domain_is_shared_and_rejects_suffix_configuration() {
         let config = Config::from_lookup(|name| match name {
             "DASHBOARD_DOMAIN" => Some("Fleet.Example.ORG.".into()),
             "DASHBOARD_AUTH_MODE" => Some("sso".into()),
@@ -405,11 +408,16 @@ mod tests {
             Some("fleet.example.org")
         );
 
-        let old = Config::from_lookup(|name| {
+        let unsupported = Config::from_lookup(|name| {
             (name == "DASHBOARD_DOMAIN_SUFFIX").then(|| "example.org".into())
         })
         .unwrap();
-        assert!(old.dashboard.unwrap_err().contains("DASHBOARD_DOMAIN"));
+        assert!(
+            unsupported
+                .dashboard
+                .unwrap_err()
+                .contains("DASHBOARD_DOMAIN")
+        );
     }
 
     #[test]
@@ -461,17 +469,8 @@ mod tests {
     }
 
     #[test]
-    fn ingress_uses_the_builtin_network_and_ignores_old_environment_variables() {
-        let config = |entries: &[(&str, &str)]| {
-            Config::from_lookup(|name| {
-                entries
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_owned())
-            })
-        };
-
-        let automatic = config(&[]).unwrap();
+    fn ingress_uses_the_builtin_network() {
+        let automatic = Config::from_lookup(|_| None).unwrap();
         assert!(automatic.network_cidr.is_none());
         assert!(
             automatic
@@ -481,18 +480,6 @@ mod tests {
         );
         assert_eq!(automatic.policy.network, "netbird-ingress");
         assert!(automatic.policy.managed_ingress);
-
-        let legacy = config(&[
-            ("DOCKER_NETWORK_CIDR", "10.10.1.0/24"),
-            ("DOCKER_NETWORK", "obsolete-bridge"),
-            ("DOCKER_INGRESS_POOL", "obsolete-pool"),
-            ("DOCKER_INGRESS_PREFIX", "obsolete-prefix"),
-        ])
-        .unwrap();
-        assert!(legacy.network_cidr.is_none());
-        assert_eq!(legacy.ingress_pool, Some(IngressPool::netbird()));
-        assert_eq!(legacy.policy.network, "netbird-ingress");
-        assert!(legacy.policy.managed_ingress);
     }
 
     #[test]
@@ -519,21 +506,27 @@ mod tests {
     }
 
     #[test]
-    fn existing_oidc_access_label_uses_the_canonical_sso_mode() {
+    fn sso_label_preserves_state_and_the_netbird_api_payload() {
         let groups = BTreeSet::from(["example-group".to_owned()]);
-        let legacy = AuthConfig::parse_app("oidc", groups.clone()).unwrap();
-        let canonical = AuthConfig::parse_app("sso", groups).unwrap();
-        assert_eq!(legacy, canonical);
-        assert_eq!(legacy.mode(), "sso");
+        let auth = AuthConfig::parse_app("sso", groups.clone()).unwrap();
+        assert_eq!(auth.mode(), "sso");
         assert_eq!(
-            serde_json::to_value(&legacy).unwrap(),
+            serde_json::to_value(&auth).unwrap(),
             json!({"sso": ["example-group"]})
         );
         let mut target = json!({});
-        legacy.apply(&mut target).unwrap();
+        auth.apply(&mut target).unwrap();
         assert_eq!(
             target["auth"]["bearer_auth"],
             json!({"enabled": true, "distribution_groups": ["example-group"]})
+        );
+        assert_eq!(
+            AuthConfig::parse_app("oidc", groups.clone()),
+            Err("invalid_auth_mode".into())
+        );
+        assert_eq!(
+            AuthConfig::parse_app("unknown", groups),
+            Err("invalid_auth_mode".into())
         );
     }
 
@@ -590,10 +583,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_global_access_cannot_silently_change_to_public() {
+    fn unsupported_global_access_cannot_silently_allow_public_routes() {
         let error = Config::from_lookup(|name| (name == "APP_AUTH_MODE").then(|| "sso".into()))
             .err()
-            .expect("legacy configuration must fail");
+            .expect("unsupported global authentication must fail");
         assert!(
             error
                 .to_string()

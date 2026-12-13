@@ -310,12 +310,9 @@ pub(super) fn verify_active_marker(
     watcher: &str,
     cidr: Ipv4Net,
 ) -> Result<()> {
-    // Networks created by the original fixed-CIDR implementation had no phase.
-    let legacy = format!("netbird-watcher/v1 {watcher} {cidr}");
     let active = description(watcher, cidr, ACTIVE);
     ensure!(
-        id_of(value)? == id
-            && matches!(value["description"].as_str(), Some(marker) if marker == legacy || marker == active),
+        id_of(value)? == id && value["description"].as_str() == Some(active.as_str()),
         RoutingUnsafe(format!(
             "NetBird ingress network {id} changed identity or claim metadata"
         ))

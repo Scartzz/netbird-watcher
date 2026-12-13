@@ -4188,23 +4188,25 @@ mod tests {
                 .contains("test:password")
         );
 
-        for mode in ["sso", "oidc"] {
-            set(
-                &mut container,
-                "netbird.http.routers.https-0-coolify-web.access",
-                mode,
-            );
-            let override_access = plan(&[container.clone()], &policy(), &BTreeMap::new());
-            assert!(override_access.issues.is_empty());
-            assert_eq!(
-                override_access.services["app.example.test"].auth.mode(),
-                "sso"
-            );
-        }
+        let access_label = "netbird.http.routers.https-0-coolify-web.access";
+        set(&mut container, access_label, "sso");
+        let override_access = plan(&[container.clone()], &policy(), &BTreeMap::new());
+        assert!(override_access.issues.is_empty());
+        assert_eq!(
+            override_access.services["app.example.test"].auth.mode(),
+            "sso"
+        );
 
-        container
-            .labels
-            .remove("netbird.http.routers.https-0-coolify-web.access");
+        set(&mut container, access_label, "unknown");
+        let invalid = plan(&[container.clone()], &policy(), &BTreeMap::new());
+        assert!(invalid.services.is_empty());
+        assert!(invalid.issues.iter().any(|issue| {
+            issue
+                .reason
+                .contains("invalid NetBird access mode or groups")
+        }));
+
+        container.labels.remove(access_label);
         set(&mut container, "netbird.basic_auth", "client:");
         let invalid = plan(&[container], &policy(), &BTreeMap::new());
         assert!(invalid.services.is_empty());

@@ -637,6 +637,25 @@ async fn incomplete_claim_catalog_does_not_authorize_or_delete_the_bridge() {
 }
 
 #[test]
+fn committed_ingress_requires_an_active_phase() {
+    let config = auto_ingress_config();
+    let cidr = automatic_cidr(&config);
+    let mut own = ingress_object("owned", TEST_WATCHER, cidr, "active");
+    let mut state = bound_state(&config);
+    state.network = Some(Network {
+        id: "owned".into(),
+        bridge: "bridge-owned".into(),
+        cidr: cidr.to_string(),
+    });
+    own["description"] = json!(format!("netbird-watcher/v1 {TEST_WATCHER} {cidr}"));
+    assert!(
+        check_networks(&config, &state, &json!([own]))
+            .unwrap_err()
+            .is::<RoutingUnsafe>()
+    );
+}
+
+#[test]
 fn committed_ingress_ignores_only_empty_tentative_duplicates() {
     let config = auto_ingress_config();
     let cidr = automatic_cidr(&config);
@@ -1504,6 +1523,92 @@ fn managed_app_body(service: &Service, name: &str, enabled: bool) -> Value {
         None,
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn publication_rejects_services_without_a_saved_cluster_pin() {
+    let config = config();
+    let app = managed_app_service("http");
+    let dashboard = dashboard_service();
+    for (mut service, remote) in [
+        (
+            app.clone(),
+            Step::get(
+                SERVICE_ITEM,
+                with_service_id(managed_app_body(&app, DOMAIN, false)),
+            ),
+        ),
+        (
+            app,
+            Step {
+                reply: Err(ApiError::Http {
+                    code: 404,
+                    ambiguous: false,
+                    retry_after: None,
+                }),
+                ..Step::get(SERVICE_ITEM, Value::Null)
+            },
+        ),
+        (
+            dashboard,
+            Step::get(
+                SERVICE_ITEM,
+                with_service_id(dashboard_body(DOMAIN, false, false)),
+            ),
+        ),
+    ] {
+        service.proxy_cluster = None;
+        let mut initial = bound_state(&config);
+        initial.services.insert(DOMAIN.into(), service.clone());
+        let directory = tempfile::tempdir().unwrap();
+        let store = open_store(&initial, directory.path()).await;
+        let api = Script::new([remote]);
+        let mut reconcile = Reconciler::new(&api, &config, &store, initial.clone());
+        let error = reconcile
+            .publish(
+                (DOMAIN, PROXY_CLUSTER),
+                service.kind,
+                service.targets,
+                (service.auth.as_ref().unwrap(), &service.restrictions),
+                HttpProxyOptions::default(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("missing pinned proxy cluster"));
+        assert_eq!(Store::inspect(directory.path()).await.unwrap(), initial);
+        api.assert_finished();
+    }
+}
+
+#[tokio::test]
+async fn reconciliation_does_not_withdraw_a_service_without_a_cluster_pin() {
+    let config = config();
+    let mut service = managed_app_service("http");
+    service.proxy_cluster = None;
+    let mut initial = bound_state(&config);
+    initial.services.insert(DOMAIN.into(), service);
+    let directory = tempfile::tempdir().unwrap();
+    let store = open_store(&initial, directory.path()).await;
+    let api = Script::new([]);
+    let mut reconcile = Reconciler::new(&api, &config, &store, initial.clone());
+    let error = reconcile
+        .reconcile(
+            &AppInventory {
+                bridge: "docker-bridge",
+                plan: &LabelPlan::default(),
+                docker: &NoDocker,
+                error_pages: None,
+                tls_error_pages: None,
+            },
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.is::<RoutingUnsafe>());
+    assert_eq!(Store::inspect(directory.path()).await.unwrap(), initial);
+    api.assert_finished();
 }
 
 #[tokio::test]

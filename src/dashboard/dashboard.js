@@ -12,7 +12,7 @@ const statusNames = {
   unknown,
 };
 const publishedModes = { http: "HTTPS", tls: "TLS", tcp: "TCP", udp: "UDP" };
-const accessNames = { public: "Public", sso: "SSO", oidc: "SSO", basic: "Basic Auth", pin: "PIN", private: "NetBird only" };
+const accessNames = { public: "Public", sso: "SSO", basic: "Basic Auth", pin: "PIN", private: "NetBird only" };
 
 const expandedRoutes = new Set();
 const refreshButton = byId("snapshot-refresh");

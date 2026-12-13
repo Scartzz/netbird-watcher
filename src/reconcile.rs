@@ -745,7 +745,7 @@ impl<'a> Reconciler<'a> {
             "automatic ingress has not been committed"
         );
         let context = self.watcher_id()?.to_owned();
-        let description = format!("netbird-watcher/v1 {context} {cidr}");
+        let description = format!("netbird-watcher/v1 {context} {cidr} active");
         let remote = self.change(Object::Network, &context, NETWORKS, Verb::Create,
             Some(json!({"name": format!("netbird-watcher-{context}"), "description": description})),
             &[]).await?;
@@ -1065,6 +1065,9 @@ impl<'a> Reconciler<'a> {
         inventory: &AppInventory<'_>,
         dashboard_ready: bool,
     ) -> Result<()> {
+        for service in self.state.services.values() {
+            pinned_proxy_cluster(service)?;
+        }
         self.bind().await?;
         let mut first_error = None;
         for service in self.state.services.values().cloned().collect::<Vec<_>>() {
@@ -1308,22 +1311,10 @@ impl<'a> Reconciler<'a> {
                 );
                 continue;
             }
-            match selection.and_then(|cluster| {
-                if matches!(service.kind, ServiceKind::App { .. })
-                    && service.proxy_cluster.is_none()
-                    && remote.is_none()
-                {
-                    // A legacy missing service can only be recreated after a fresh
-                    // catalog check, under the cluster currently selected by its domain.
-                    Ok(cluster)
-                } else {
-                    verify_service_cluster(&service, remote.as_ref(), cluster).map(|()| cluster)
-                }
-            }) {
-                Ok(cluster) if remote.is_some() => {
-                    self.pin_service_cluster(&service, cluster).await?
-                }
-                Ok(_) => {}
+            match selection
+                .and_then(|cluster| verify_service_cluster(&service, remote.as_ref(), cluster))
+            {
+                Ok(()) => {}
                 Err(error) => {
                     if service.kind.listen_port().is_some() {
                         self.delete_service(&service.domain)
@@ -1912,18 +1903,6 @@ impl<'a> Reconciler<'a> {
         Ok(remote)
     }
 
-    async fn pin_service_cluster(&mut self, service: &Service, cluster: &str) -> Result<()> {
-        if service.proxy_cluster.is_none() {
-            let mut next = self.state.clone();
-            next.services
-                .get_mut(&service.domain)
-                .context("missing proxy service ownership")?
-                .proxy_cluster = Some(cluster.into());
-            self.save(next).await?;
-        }
-        Ok(())
-    }
-
     async fn needs_publish(
         &mut self,
         (domain, cluster): (&str, &str),
@@ -1941,9 +1920,7 @@ impl<'a> Reconciler<'a> {
             "domain {domain} belongs to another local service"
         );
         let remote = self.remote_service(&service).await?;
-        if service.proxy_cluster.is_some() || remote.is_some() {
-            verify_service_cluster(&service, remote.as_ref(), cluster)?;
-        }
+        verify_service_cluster(&service, remote.as_ref(), cluster)?;
         let Some(remote) = remote else {
             return Ok(true);
         };
@@ -1985,12 +1962,7 @@ impl<'a> Reconciler<'a> {
                 "domain {domain} belongs to another local service"
             );
             let remote = self.remote_service(&service).await?;
-            if service.kind == ServiceKind::Dashboard
-                || service.proxy_cluster.is_some()
-                || remote.is_some()
-            {
-                verify_service_cluster(&service, remote.as_ref(), cluster)?;
-            }
+            verify_service_cluster(&service, remote.as_ref(), cluster)?;
             // Retain the pin until a replacement under the same cluster has been confirmed.
             remote.map(|_| Service {
                 kind: kind.clone(),
@@ -2140,7 +2112,6 @@ impl<'a> Reconciler<'a> {
         }
         if let Some(cluster) = cluster {
             verify_service_cluster(service, Some(&remote), cluster)?;
-            self.pin_service_cluster(service, cluster).await?;
         }
         let mut body = service_body(
             (remote["name"].as_str().unwrap_or(domain), domain),
@@ -2221,9 +2192,6 @@ impl<'a> Reconciler<'a> {
                 targets: targets.clone(),
                 enabled,
                 auth: Some(auth.without_credentials()),
-                proxy_cluster: cluster
-                    .map(str::to_owned)
-                    .or_else(|| service.proxy_cluster.clone()),
                 ..service.clone()
             },
         );
@@ -2253,11 +2221,7 @@ impl<'a> Reconciler<'a> {
             }
         })?;
         if expected.enabled {
-            let cluster = expected
-                .proxy_cluster
-                .as_deref()
-                .or_else(|| self.state.services.get(domain)?.proxy_cluster.as_deref())
-                .context("missing pinned proxy cluster")?;
+            let cluster = pinned_proxy_cluster(expected)?;
             verify_service_cluster(expected, Some(&response), cluster)
                 .map_err(|error| RoutingUnsafe(error.to_string()))?;
         } else {
@@ -3073,19 +3037,12 @@ pub fn verify_service_cluster(
     remote: Option<&Value>,
     selected: &str,
 ) -> Result<()> {
-    if let Some(saved) = service.proxy_cluster.as_deref() {
-        ensure!(
-            saved == selected,
-            "proxy service {} is pinned to {saved}, but the domain now selects {selected}",
-            service.domain
-        );
-    } else {
-        ensure!(
-            remote.is_some(),
-            "unconfirmed proxy cluster for {} without its owned remote service",
-            service.domain
-        );
-    }
+    let saved = pinned_proxy_cluster(service)?;
+    ensure!(
+        saved == selected,
+        "proxy service {} is pinned to {saved}, but the domain now selects {selected}",
+        service.domain
+    );
     if let Some(remote) = remote {
         ensure!(
             remote["proxy_cluster"].as_str() == Some(selected),
@@ -3094,6 +3051,16 @@ pub fn verify_service_cluster(
         );
     }
     Ok(())
+}
+
+fn pinned_proxy_cluster(service: &Service) -> Result<&str> {
+    service.proxy_cluster.as_deref().ok_or_else(|| {
+        RoutingUnsafe(format!(
+            "missing pinned proxy cluster for {}",
+            service.domain
+        ))
+        .into()
+    })
 }
 
 fn group_ids(value: &Value) -> Option<BTreeSet<&str>> {

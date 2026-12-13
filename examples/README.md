@@ -10,7 +10,7 @@ Run the following commands on your Linux Docker host from the repository's `exam
 
 Set the management URL and `DASHBOARD_DOMAIN` in the `environment` block in `compose.watcher.yaml`. Watchers configured with the same domain appear in a shared fleet dashboard. With the defaults in this example, anyone authorized in the NetBird account can access the dashboard after SSO sign-in. Set `DASHBOARD_AUTH_GROUP_IDS` to restrict access to specific SSO groups. Leave the domain variable unset to disable the dashboard. Set the demo application's domain in its `Host()` label in `compose.app.yaml`.
 
-To declare the demo's HTTPS route directly with SSO, set these runtime variables on the demo service. Replace the application's previous routing declaration and redeploy its container.
+To declare the demo's HTTPS route directly with SSO, use these runtime variables in place of its Traefik labels. Apply the Compose configuration to update the container.
 
 ```yaml
 environment:

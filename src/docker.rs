@@ -22,7 +22,7 @@ use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
 use tokio::sync::{RwLock, mpsc};
 
-const LEGACY_WATCHER_LABEL: &str = "io.netbird-watcher.id";
+const WATCHER_ID_LABEL: &str = "io.netbird-watcher.id";
 const WATCHER_ROLE_LABEL: &str = "io.netbird-watcher.instance";
 const NETWORK_OWNER_LABEL: &str = "io.netbird-watcher.managed-by";
 const PROJECT_LABEL: &str = "com.docker.compose.project";
@@ -137,7 +137,7 @@ impl DockerClient {
         let network_id = bridge.id.clone().context("Docker bridge ID is missing")?;
         let summaries = self.containers().await?;
         let hostname = watcher_hostname().await?;
-        let own_id = own_container_id(&summaries, &hostname, Some(watcher_id))?;
+        let own_id = own_container_id(&summaries, &hostname)?;
         let mut backend_ids = Vec::new();
 
         for summary in &summaries {
@@ -150,7 +150,7 @@ impl DockerClient {
         }
 
         let own_inspect = self.inspect(own_id).await?;
-        verify_watcher_inspect(&own_inspect, own_id, &hostname, Some(watcher_id))?;
+        verify_watcher_inspect(&own_inspect, own_id, &hostname)?;
         ensure!(
             network_ip(&own_inspect, &network_id, cidr).is_some(),
             "watcher has no running endpoint on the configured Docker bridge",
@@ -236,15 +236,12 @@ impl DockerClient {
         Ok(subnets.into_iter().collect())
     }
 
-    pub(crate) async fn watcher_container(
-        &self,
-        legacy_watcher_id: Option<&str>,
-    ) -> Result<String> {
+    pub(crate) async fn watcher_container(&self) -> Result<String> {
         let hostname = watcher_hostname().await?;
         let summaries = self.containers().await?;
-        let id = own_container_id(&summaries, &hostname, legacy_watcher_id)?;
+        let id = own_container_id(&summaries, &hostname)?;
         let inspect = self.inspect(id).await?;
-        verify_watcher_inspect(&inspect, id, &hostname, legacy_watcher_id)?;
+        verify_watcher_inspect(&inspect, id, &hostname)?;
         Ok(id.to_owned())
     }
 
@@ -268,7 +265,7 @@ impl DockerClient {
         );
         let hostname = watcher_hostname().await?;
         let inspect = self.inspect(watcher_container).await?;
-        verify_watcher_inspect(&inspect, watcher_container, &hostname, Some(watcher_id))?;
+        verify_watcher_inspect(&inspect, watcher_container, &hostname)?;
 
         let existing = self.inspect_network(name).await?;
         if let Some(expected_id) = expected_id {
@@ -780,49 +777,24 @@ fn is_docker_id(id: &str) -> bool {
     id.len() == 64 && lowercase_hex(id)
 }
 
-fn matches_watcher_marker(
-    labels: Option<&HashMap<String, String>>,
-    legacy_watcher_id: Option<&str>,
-) -> bool {
-    labels.is_some_and(|labels| {
-        if let Some(legacy) = labels.get(LEGACY_WATCHER_LABEL) {
-            Some(legacy.as_str()) == legacy_watcher_id
-        } else {
-            labels
-                .get(WATCHER_ROLE_LABEL)
-                .is_some_and(|role| role == "true")
-        }
-    })
+fn matches_watcher_marker(labels: Option<&HashMap<String, String>>) -> bool {
+    labels
+        .and_then(|labels| labels.get(WATCHER_ROLE_LABEL))
+        .is_some_and(|role| role == "true")
 }
 
-fn matches_own_hostname(
-    id: &str,
-    labels: Option<&HashMap<String, String>>,
-    hostname: &str,
-    legacy_watcher_id: Option<&str>,
-) -> bool {
-    if docker_hostname(hostname) {
-        id.starts_with(hostname)
-    } else {
-        legacy_watcher_id.is_some_and(|legacy| {
-            labels.and_then(|labels| labels.get(LEGACY_WATCHER_LABEL).map(String::as_str))
-                == Some(legacy)
-        })
-    }
+fn matches_own_hostname(id: &str, hostname: &str) -> bool {
+    docker_hostname(hostname) && id.starts_with(hostname)
 }
 
-fn own_container_id<'a>(
-    summaries: &'a [ContainerSummary],
-    hostname: &str,
-    legacy_watcher_id: Option<&str>,
-) -> Result<&'a str> {
+fn own_container_id<'a>(summaries: &'a [ContainerSummary], hostname: &str) -> Result<&'a str> {
     let mut candidates = summaries
         .iter()
         .filter(|summary| summary.state == Some(ContainerSummaryStateEnum::RUNNING))
         .filter_map(|summary| {
             let id = summary.id.as_deref().filter(|id| is_docker_id(id))?;
             let labels = summary.labels.as_ref();
-            matches_own_hostname(id, labels, hostname, legacy_watcher_id).then_some((id, labels))
+            matches_own_hostname(id, hostname).then_some((id, labels))
         });
     let (own_id, labels) = candidates
         .next()
@@ -832,7 +804,7 @@ fn own_container_id<'a>(
         "expected exactly one Docker container for this watcher"
     );
     ensure!(
-        matches_watcher_marker(labels, legacy_watcher_id),
+        matches_watcher_marker(labels),
         "running watcher container has no matching Docker role marker"
     );
     Ok(own_id)
@@ -842,7 +814,6 @@ fn verify_watcher_inspect(
     inspect: &ContainerInspectResponse,
     id: &str,
     hostname: &str,
-    legacy_watcher_id: Option<&str>,
 ) -> Result<()> {
     let config = inspect
         .config
@@ -851,9 +822,8 @@ fn verify_watcher_inspect(
     let labels = config.labels.as_ref();
     ensure!(
         inspect.id.as_deref() == Some(id)
-            && matches_own_hostname(id, labels, hostname, legacy_watcher_id)
-            && matches_watcher_marker(labels, legacy_watcher_id)
-            && (docker_hostname(hostname) || config.hostname.as_deref() == Some(hostname)),
+            && matches_own_hostname(id, hostname)
+            && matches_watcher_marker(labels),
         "Docker watcher container identity changed during inspection"
     );
     ensure!(
@@ -934,7 +904,7 @@ fn backend_kind(labels: &HashMap<String, String>) -> Option<BackendKind<'_>> {
         .get(ONE_OFF_LABEL)
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
         || labels.contains_key(SWARM_LABEL)
-        || labels.contains_key(LEGACY_WATCHER_LABEL)
+        || labels.contains_key(WATCHER_ID_LABEL)
         || labels.contains_key(WATCHER_ROLE_LABEL)
     {
         return None;
@@ -1140,30 +1110,25 @@ mod tests {
         let watcher = watcher_summary(id.clone(), marker);
         let mut duplicate =
             watcher_summary(format!("{short_id}{}", "b".repeat(52)), HashMap::new());
-        assert!(own_container_id(&[watcher.clone(), duplicate.clone()], short_id, None).is_err());
+        assert!(own_container_id(&[watcher.clone(), duplicate.clone()], short_id).is_err());
         duplicate.state = Some(ContainerSummaryStateEnum::EXITED);
         for hostname in [short_id, &id] {
             assert_eq!(
-                own_container_id(&[watcher.clone(), duplicate.clone()], hostname, None).unwrap(),
+                own_container_id(&[watcher.clone(), duplicate.clone()], hostname).unwrap(),
                 id
             );
         }
-        assert!(own_container_id(&[watcher], "custom-hostname", None).is_err());
-        assert!(own_container_id(&[watcher_summary(id, HashMap::new())], short_id, None).is_err());
+        assert!(own_container_id(&[watcher], "custom-hostname").is_err());
+        assert!(own_container_id(&[watcher_summary(id, HashMap::new())], short_id).is_err());
     }
 
     #[test]
-    fn legacy_labels_require_the_saved_watcher_id() {
+    fn watcher_id_label_alone_does_not_identify_its_container() {
         let id = "a".repeat(64);
-        let legacy = HashMap::from([(LEGACY_WATCHER_LABEL.to_owned(), "saved-watcher".to_owned())]);
-        let containers = [watcher_summary(id.clone(), legacy)];
-        assert_eq!(
-            own_container_id(&containers, "custom-hostname", Some("saved-watcher")).unwrap(),
-            id
-        );
-        assert!(own_container_id(&containers, "custom-hostname", None).is_err());
-        assert!(own_container_id(&containers, "aaaaaaaaaaaa", Some("another-watcher")).is_err());
-        assert!(own_container_id(&containers, "bbbbbbbbbbbb", Some("saved-watcher")).is_err());
+        let labels = HashMap::from([(WATCHER_ID_LABEL.to_owned(), "fixture-watcher".to_owned())]);
+        let containers = [watcher_summary(id.clone(), labels)];
+        assert!(own_container_id(&containers, &id[..12]).is_err());
+        assert!(own_container_id(&containers, "custom-hostname").is_err());
     }
 
     #[test]
@@ -1180,7 +1145,7 @@ mod tests {
         for (label, value) in [
             (ONE_OFF_LABEL, "True"),
             (SWARM_LABEL, "swarm-service"),
-            (LEGACY_WATCHER_LABEL, "watcher"),
+            (WATCHER_ID_LABEL, "watcher"),
             (WATCHER_ROLE_LABEL, "true"),
         ] {
             labels.insert(label.to_owned(), value.to_owned());

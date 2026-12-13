@@ -161,9 +161,7 @@ async fn prepare_ingress(
     loop {
         let attempt = async {
             let docker = DockerClient::connect(&config.docker_host).await?;
-            let own_id = docker
-                .watcher_container(reconciler.state.watcher_id())
-                .await?;
+            let own_id = docker.watcher_container().await?;
 
             let subnets = docker.local_ipv4_subnets().await?;
             let cidr = reconciler.reserve_ingress(&subnets).await?;

@@ -33,7 +33,7 @@ You need a Linux Docker host with Compose, a NetBird account with a running Reve
 Clone this repository and open `examples/compose.watcher.yaml`. Set `NETBIRD_MANAGEMENT_URL` and, if you want the dashboard, `DASHBOARD_DOMAIN`. Supply `NETBIRD_API_TOKEN` through the deployment environment. Authenticate Docker with GHCR if the package is private. [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
 
 ```sh
-WATCHER_IMAGE=ghcr.io/scartzz/netbird-watcher:0.1.0 \
+WATCHER_IMAGE=ghcr.io/scartzz/netbird-watcher:0.1.1 \
   docker compose -f examples/compose.watcher.yaml up -d --no-build --pull always
 
 docker compose -f examples/compose.watcher.yaml exec watcher netbird-watcher status
@@ -76,12 +76,12 @@ The Watcher publishes selected Docker IPs as individual `/32` resources. It stor
 
 | Guide | What it covers |
 | --- | --- |
-| [Labels and Traefik compatibility](TRAEFIK-COMPATIBILITY.md) | Direct labels, runtime variables, protocol options, and supported legacy rules |
+| [Labels and Traefik compatibility](TRAEFIK-COMPATIBILITY.md) | Direct labels, runtime variables, protocol options, and supported Traefik rules |
 | [Operations](OPERATIONS.md) | API access, error pages, recovery, logging, and cleanup |
 | [Compose examples](examples/README.md) | Run the Watcher and an example application on separate Compose projects |
-| [Dashboard](DASHBOARD.md) | Fleet navigation, access, and migration from individual dashboards |
+| [Dashboard](DASHBOARD.md) | Fleet navigation, access, and the shared dashboard service |
 | [Fleet operation](FLEET.md) | Automatic subnet allocation, ownership boundaries, and shared dashboards |
-| [Label migration prompt](NETBIRD-LABELS-AGENT.md) | Generate direct labels or translate an existing Traefik deployment |
+| [Label configuration prompt](NETBIRD-LABELS-AGENT.md) | Generate direct labels or translate an existing Traefik deployment |
 | [NetBird feature requests](NETBIRD-FEATURE-REQUESTS.md) | Current compatibility gaps and proposed upstream improvements |
 
 ## Build and contribute

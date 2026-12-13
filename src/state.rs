@@ -139,16 +139,11 @@ pub struct Service {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServiceKind {
     App {
         project: String,
-        #[serde(
-            default,
-            alias = "ppv2",
-            deserialize_with = "deserialize_tls_listener",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tls: Option<TlsListener>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tcp_listen_port: Option<u16>,
@@ -164,28 +159,6 @@ pub enum ServiceKind {
 pub struct TlsListener {
     pub listen_port: u16,
     pub ppv2: bool,
-}
-
-fn deserialize_tls_listener<'de, D>(deserializer: D) -> Result<Option<TlsListener>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum StoredListener {
-        Tls(TlsListener),
-        LegacyPpv2Port(u16),
-    }
-
-    Ok(
-        Option::<StoredListener>::deserialize(deserializer)?.map(|listener| match listener {
-            StoredListener::Tls(tls) => tls,
-            StoredListener::LegacyPpv2Port(listen_port) => TlsListener {
-                listen_port,
-                ppv2: true,
-            },
-        }),
-    )
 }
 
 impl ServiceKind {
@@ -553,7 +526,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_targets_inherit_service_authentication() {
+    fn targets_default_to_inheriting_service_authentication() {
         let target: Target = serde_json::from_value(serde_json::json!({
             "path": "/", "target_type": "host", "target_id": "resource",
             "port": 8080, "protocol": "http",
@@ -563,22 +536,29 @@ mod tests {
     }
 
     #[test]
-    fn reads_legacy_ppv2_service_kind_as_tls_with_proxy_protocol() {
-        let legacy = serde_json::json!({"app": {"project": "demo", "ppv2": 8443}});
-        let kind: ServiceKind = serde_json::from_value(legacy).unwrap();
+    fn tls_service_kind_round_trips_with_proxy_protocol() {
+        let current = serde_json::json!({
+            "app": {"project": "demo", "tls": {"listen_port": 8443, "ppv2": true}}
+        });
+        let kind: ServiceKind = serde_json::from_value(current.clone()).unwrap();
         assert_eq!(kind.mode(), "tls");
         assert_eq!(kind.listen_port(), Some(8443));
         assert!(kind.ppv2_enabled());
-        assert_eq!(
-            serde_json::to_value(kind).unwrap(),
-            serde_json::json!({"app": {
-                "project": "demo", "tls": {"listen_port": 8443, "ppv2": true}
-            }})
-        );
+        assert_eq!(serde_json::to_value(kind).unwrap(), current);
     }
 
     #[test]
-    fn reads_existing_tcp_service_kind_with_proxy_protocol_disabled() {
+    fn rejects_noncanonical_tls_service_kind() {
+        for value in [
+            serde_json::json!({"app": {"project": "demo", "ppv2": 8443}}),
+            serde_json::json!({"app": {"project": "demo", "tls": 8443}}),
+        ] {
+            assert!(serde_json::from_value::<ServiceKind>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn tcp_service_kind_defaults_to_no_proxy_protocol() {
         let original = serde_json::json!({"app": {"project": "demo", "tcp_listen_port": 2222}});
         let kind: ServiceKind = serde_json::from_value(original.clone()).unwrap();
         assert_eq!(kind.mode(), "tcp");

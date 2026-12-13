@@ -4,25 +4,22 @@
 
 **Publish Docker and Coolify services through the NetBird Reverse Proxy.**
 
-Declare routes on your containers. Watcher discovers them, connects the backends over NetBird, and reconciles the proxy as containers change.
+Declare routes with Docker labels. Watcher connects your containers to NetBird and updates routes as backends change.
 
 [![CI](https://github.com/Scartzz/netbird-watcher/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Scartzz/netbird-watcher/actions/workflows/ci.yml)
 [![Apache 2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Container images on GHCR](https://img.shields.io/badge/container-GHCR-24292f)](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
+[![Latest release](https://img.shields.io/github/v/release/Scartzz/netbird-watcher?label=release)](https://github.com/Scartzz/netbird-watcher/releases/latest)
+[![Public image on GHCR](https://img.shields.io/badge/image-GHCR-ff9a68)](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
 
-[Quick start](#quick-start) · [Routing labels](TRAEFIK-COMPATIBILITY.md) · [Operations](OPERATIONS.md) · [Fleet dashboard](DASHBOARD.md)
+[Quick start](#quick-start) · [Dashboard preview](#dashboard-preview) · [Routing labels](TRAEFIK-COMPATIBILITY.md) · [Operations](OPERATIONS.md)
 
 *An independent community project for NetBird.*
 
 </div>
 
-## What you can do
+[![Fleet dashboard listing three example Watchers, with reachability and route health at a glance](docs/images/fleet-dashboard.png)](docs/images/fleet-dashboard.png)
 
-- **Publish from Compose or Coolify.** Use direct `netbird.*` labels, their runtime environment equivalents, or supported Traefik labels already present on your containers.
-- **Expose the right protocol.** Publish HTTPS with TLS termination at NetBird, TLS passthrough with optional PROXY protocol v2, or raw TCP and UDP listeners.
-- **Control access at the proxy.** HTTPS can use NetBird SSO, PIN, Basic Auth, or private peer access. Supported modes also accept CIDR, country, and CrowdSec filters.
-- **Run one Watcher per Docker host.** The container runs its own NetBird agent. The proxy reaches app containers through an automatically managed Docker bridge without published host ports.
-- **See your fleet in one place.** A shared, read-only dashboard shows routes, backends, errors, and Watchers. Each Watcher also has a detail page on the same dashboard domain.
+<p align="center"><sub>Fleet overview with example data. Select an image to open it at full size.</sub></p>
 
 ## Quick start
 
@@ -55,6 +52,22 @@ services:
 ```
 
 Visitors can open the configured domain over HTTPS without signing in. For existing Coolify labels or routes configured through runtime variables, see the routing guides. [Traefik compatibility](TRAEFIK-COMPATIBILITY.md) · [Environment-based routing](OPERATIONS.md#routing-with-environment-variables)
+
+## Dashboard preview
+
+The optional, read-only dashboard lets you move from fleet health to the routes, peers, and activity of a single Watcher. [Dashboard guide](DASHBOARD.md)
+
+| Route details | Label reference |
+| --- | --- |
+| [![Expanded public HTTPS route showing its selected backend, status, and Docker labels](docs/images/watcher-routes.png)](docs/images/watcher-routes.png) | [![Label reference filtered to PROXY Protocol v2 with a copyable TLS Compose example](docs/images/label-reference.png)](docs/images/label-reference.png) |
+| Inspect the selected backend and the labels that produced the route. | Find a label and copy a Compose example. |
+
+## What you can do
+
+- **Publish from Compose or Coolify.** Use direct `netbird.*` labels, their runtime environment equivalents, or supported Traefik labels already present on your containers.
+- **Expose the right protocol.** Publish HTTPS with TLS termination at NetBird, TLS passthrough with optional PROXY protocol v2, or raw TCP and UDP listeners.
+- **Control access at the proxy.** HTTPS can use NetBird SSO, PIN, Basic Auth, or private peer access. Supported modes also accept CIDR, country, and CrowdSec filters.
+- **Run one Watcher per Docker host.** The container runs its own NetBird agent. The proxy reaches app containers through an automatically managed Docker bridge without published host ports.
 
 ## How it works
 

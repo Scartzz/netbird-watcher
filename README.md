@@ -27,19 +27,58 @@ You need a Linux Docker host with Compose, a NetBird account with a running Reve
 
 ### 1. Start the Watcher
 
-Clone this repository and set `NETBIRD_MANAGEMENT_URL` in `examples/compose.watcher.yaml`. Supply `NETBIRD_API_TOKEN` through the deployment environment. Compose pulls the public image from GitHub Container Registry without a registry login. [Container package](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
+On your Docker host, save this as `compose.yaml` and replace `NETBIRD_MANAGEMENT_URL` with the HTTPS origin of your NetBird Management instance. Compose pulls the public image from GitHub Container Registry without a registry login. [Container package](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
 
-```sh
-docker compose -f examples/compose.watcher.yaml up -d --pull always
+```yaml
+name: netbird-watcher
 
-docker compose -f examples/compose.watcher.yaml exec watcher netbird-watcher status
+services:
+  watcher:
+    image: "${WATCHER_IMAGE:-ghcr.io/scartzz/netbird-watcher:0.1.1}"
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      NETBIRD_MANAGEMENT_URL: "https://netbird.example.org"
+      NETBIRD_API_TOKEN: "${NETBIRD_API_TOKEN:?set NETBIRD_API_TOKEN}"
+      # DASHBOARD_DOMAIN: "fleet.proxy.example.org"
+      # DASHBOARD_AUTH_MODE: "sso"
+      LOG_FORMAT: "json"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - agent-state:/var/lib/netbird
+      - watcher-state:/var/lib/netbird-watcher
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/netbird-watcher", "status"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  agent-state:
+  watcher-state:
 ```
 
-The Watcher registers its embedded NetBird peer and allocates its ingress bridge. To enable the fleet dashboard, set `DASHBOARD_DOMAIN` and configure dashboard access. The Docker socket grants privileged access to the host. [Deployment example](examples/README.md) · [Docker access and required API permissions](OPERATIONS.md)
+In the directory containing `compose.yaml`, export your NetBird service account’s PAT and start the Watcher.
+
+```sh
+export NETBIRD_API_TOKEN='your-netbird-pat'
+docker compose up -d --pull always
+docker compose exec watcher netbird-watcher status
+```
+
+The Watcher registers its embedded NetBird peer and allocates its ingress bridge. To enable the optional fleet dashboard with SSO, uncomment `DASHBOARD_DOMAIN` and `DASHBOARD_AUTH_MODE` and use a separate proxy domain for the dashboard. The Docker socket grants privileged access to the host. [Deployment example](examples/README.md) · [Docker access and required API permissions](OPERATIONS.md)
 
 ### 2. Publish a service
 
-Add this service to a separate Compose project and replace the example domain with one served by your NetBird Proxy. Start it with `docker compose up -d`. The browser connects to the HTTPS proxy. The proxy uses HTTP on container port `80`.
+Save this as `compose.yaml` in a separate directory and replace the example domain with one served by your NetBird Proxy. Run `docker compose up -d` in that directory. The browser connects to the HTTPS proxy. The proxy uses HTTP on container port `80`.
 
 ```yaml
 services:
@@ -52,6 +91,8 @@ services:
 ```
 
 Visitors can open the configured domain over HTTPS without signing in. For existing Coolify labels or routes configured through runtime variables, see the routing guides. [Traefik compatibility](TRAEFIK-COMPATIBILITY.md) · [Environment-based routing](OPERATIONS.md#routing-with-environment-variables)
+
+From the Watcher's Compose directory, run `docker compose exec watcher netbird-watcher cleanup --full --apply` to remove its published services, peer, and ingress bridge. The Watcher clears its local state and stays paused until the next container restart. [Full cleanup and preview](OPERATIONS.md#uninstall-a-watcher)
 
 ## Dashboard preview
 

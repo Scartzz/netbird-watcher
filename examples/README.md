@@ -1,16 +1,16 @@
-# Docker-Compose-Beispiel
+# Docker Compose example
 
-Das Beispiel enthält zwei getrennte Projekte. `netbird-watcher` führt den Watcher und den integrierten Agenten aus. `demo` startet eine Test-Webanwendung. Der Watcher bindet die App anhand ihrer Labels an seine automatisch eingerichtete Bridge an. App und Dashboard werden über ihre NetBird-Domains aufgerufen. Die Compose-Projekte veröffentlichen keine Host-Ports.
+This example contains two separate projects. `netbird-watcher` runs the Watcher and its integrated NetBird agent. `demo` runs a sample web application. The Watcher uses the application's labels to attach the container to its automatically managed bridge. The application and dashboard are reachable through their NetBird domains. Neither Compose project publishes host ports.
 
-Die Betriebsdokumentation zeigt auch eigenständige Dienste mit NetBird-Labels und der zugehörigen Portkonfiguration. [HTTPS-Beispiel](../OPERATIONS.md#https-mit-netbird-labels) · [TLS-Beispiel](../OPERATIONS.md#tls-passthrough) · [TCP-Beispiel für SSH](../OPERATIONS.md#rohe-tcp-veröffentlichung) · [UDP-Beispiel für einen Spielserver](../OPERATIONS.md#rohe-udp-veröffentlichung)
+The operations guide also shows how to publish standalone services and configure their ports. [HTTPS example](../OPERATIONS.md#https-with-netbird-labels) · [TLS passthrough example](../OPERATIONS.md#tls-passthrough) · [TCP example for SSH](../OPERATIONS.md#raw-tcp-publication) · [UDP example for a game server](../OPERATIONS.md#raw-udp-publication)
 
-## Konfiguration
+## Configuration
 
-Die folgenden Befehle laufen auf dem Linux-Docker-Host im Eigenprojekt, mit dem Unterverzeichnis `examples` als Arbeitsverzeichnis. Verwende einen vorhandenen NetBird-Account mit zwei nutzbaren Proxy-Domains, passenden DNS-Einträgen und funktionsfähigem SSO. Der Watcher ermittelt den Proxy-Cluster für jede der beiden Domains über die NetBird-API.
+Run the following commands on your Linux Docker host from the repository's `examples` directory. Use an existing NetBird account with two available proxy domains, matching DNS records, and working SSO. The Watcher looks up the proxy cluster for each domain through the NetBird API.
 
-Trage die Management-URL und die feste `DASHBOARD_DOMAIN` im `environment`-Block von `compose.watcher.yaml` ein. Watcher mit derselben Domain erscheinen in einer gemeinsamen Fleet-Ansicht. Im Beispiel können alle für den NetBird-Account zugelassenen Nutzer nach der SSO-Anmeldung auf das Dashboard zugreifen. Mit `DASHBOARD_AUTH_GROUP_IDS` kannst du den Zugriff auf bestimmte SSO-Gruppen beschränken. Ohne gesetzte Domain-Variable ist das Dashboard deaktiviert. Für die Demo-App trägst du ihre Domain direkt im `Host()`-Label von `compose.app.yaml` ein.
+Set the management URL and `DASHBOARD_DOMAIN` in the `environment` block in `compose.watcher.yaml`. Watchers configured with the same domain appear in a shared fleet dashboard. With the defaults in this example, anyone authorized in the NetBird account can access the dashboard after SSO sign-in. Set `DASHBOARD_AUTH_GROUP_IDS` to restrict access to specific SSO groups. Leave the domain variable unset to disable the dashboard. Set the demo application's domain in its `Host()` label in `compose.app.yaml`.
 
-Für eine direkte SSO-geschützte Web-Route kannst du am Demo-App-Dienst alternativ diese Laufzeitvariablen setzen. Ersetze bei der Umstellung die bisherige Routendeklaration dieser App und stelle den Container erneut bereit.
+To declare the demo's HTTPS route directly with SSO, set these runtime variables on the demo service. Replace the application's previous routing declaration and redeploy its container.
 
 ```yaml
 environment:
@@ -20,15 +20,15 @@ environment:
   NETBIRD_WATCHER_LABEL__NETBIRD__HTTPS__WEB__ACCESS: "sso"
 ```
 
-In einer nativen Coolify-Datenbank trägst du die Variablen an der Datenbankressource ein. [Kodierung und Datenbankbeispiel](../OPERATIONS.md#routing-per-umgebungsvariablen)
+For a standalone Coolify database, set the runtime variables on the database resource. [Variable encoding and database example](../OPERATIONS.md#routing-with-environment-variables)
 
-Der Watcher speichert seine automatisch vergebene Installationskennung im Volume `watcher-state`. Für die Erkennung des laufenden Containers verwendet das Beispiel den Docker-Standard-Hostname.
+The Watcher stores its automatically assigned installation ID in the `watcher-state` volume. The example uses Docker's default hostname to identify the running Watcher container.
 
-Der `environment`-Block übernimmt den PAT des Service-Accounts als `NETBIRD_API_TOKEN` aus den Variablen deiner Bereitstellung. Für den lokalen Compose-Aufruf kann er aus der aktuellen Shell kommen. Der Watcher erzeugt den Einmalschlüssel für die Erstregistrierung über die NetBird-API und speichert ihn bis zur Bestätigung des Peers im Volume `watcher-state`.
+Set `NETBIRD_API_TOKEN` to the service account's PAT in your deployment environment. For local Compose commands you can export it from your current shell. The Watcher generates a one-time setup key through the NetBird API for initial enrollment and stores it in `watcher-state` until it confirms the peer.
 
-Das Beispiel bindet `/var/run/docker.sock` lokal ein. Auf einem regulären Linux-Docker-Host öffnet der Watcher den Socket als UID 0. Der Zugriff auf die Docker-API über diesen Socket ist hostprivilegiert. Für einen gefilterten Docker-Endpunkt setze `DOCKER_HOST` auf dessen Adresse und entferne den Socket-Mount aus dem Watcher-Compose. Die benötigten Docker-Operationen stehen in der [Betriebsdokumentation](../OPERATIONS.md).
+The example mounts the local Docker socket at `/var/run/docker.sock`. On a standard Linux Docker host, the Watcher opens it as UID 0. Access to the Docker API through this socket carries host privileges. To use a filtered Docker endpoint, set `DOCKER_HOST` to that endpoint and remove the socket mount from the Watcher Compose file. [Required Docker operations](../OPERATIONS.md)
 
-## Start und Status
+## Startup and status
 
 ```sh
 docker compose -f compose.watcher.yaml up -d --build
@@ -37,10 +37,10 @@ docker compose -f compose.watcher.yaml exec watcher netbird-watcher status
 docker compose -f compose.app.yaml up -d
 ```
 
-Prüfe anschließend die öffentliche Demo-Domain und öffne das Dashboard als zugelassener Nutzer. Wenn die Demo-App entfallen soll, führe `docker compose -f compose.app.yaml down` aus. Der laufende Watcher gleicht seine zugehörigen Routen ab. Die beiden Watcher-Volumes speichern NetBird-Identität und Besitzzuordnungen. Sichere sie gemeinsam. Für die endgültige Deinstallation folge dem [Cleanup-Verfahren](../OPERATIONS.md#betriebsbefehle).
+Check the public demo domain and open the dashboard as an authorized user. To remove the demo application, run `docker compose -f compose.app.yaml down`. The running Watcher reconciles the application's routes. Back up both Watcher volumes together to preserve the NetBird identity and ownership records. For permanent removal, follow the cleanup procedure. [Operational commands](../OPERATIONS.md#operational-commands)
 
-Der Container-Healthcheck verwendet `status` für die Erreichbarkeit des lokalen Prozesses. Verwende `status --ready` für einen Exit-Code, der die Routing-Bereitschaft berücksichtigt.
+The container health check uses `status` to confirm that the local process responds. Use `status --ready` for an exit code that also reflects routing readiness.
 
-## Netzwerk
+## Networking
 
-Compose nutzt sein eigenes Standardnetz für ausgehende Verbindungen des Watchers. Im Betrieb liest der Watcher den IPv4-Overlay-Bereich des NetBird-Accounts und bezieht die sichtbaren NetBird-Routen und Docker-IPAM-Subnetze in die Vergabe ein. Er reserviert ein freies `/24` und legt `netbird-ingress` über die Docker-API an. Freigegebene Apps erhalten automatisch einen zusätzlichen Anschluss an diese Bridge. [Subnetzvergabe und Flottenbetrieb](../FLEET.md#automatische-bridge)
+Compose uses its default network for Watcher outbound connections. At runtime, the Watcher reads the NetBird account's IPv4 overlay range and uses visible NetBird routes and Docker IPAM subnets to select an available `/24`. It reserves that subnet and creates `netbird-ingress` through the Docker API. Eligible applications automatically receive an additional connection to that bridge. [Subnet allocation and fleet operations](../FLEET.md#automatic-bridge)

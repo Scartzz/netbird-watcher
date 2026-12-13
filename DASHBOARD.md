@@ -1,20 +1,20 @@
-# Integriertes Dashboard
+# Integrated dashboard
 
-Das schreibgeschützte Web-Dashboard ist ein Axum-Modul derselben Rust-Anwendung. Setze dieselbe `DASHBOARD_DOMAIN` und dieselbe Dashboard-Authentifizierung auf allen Watchern einer Flotte. Der gewählte Watcher bedient die Domain über einen gemeinsamen NetBird-Dienst.
+The read-only web dashboard runs as an Axum module in the same Rust application. Set the same `DASHBOARD_DOMAIN` and dashboard authentication on every watcher in the fleet. The elected watcher serves the domain through a shared NetBird service.
 
-| Pfad | Inhalt |
+| Path | Contents |
 |---|---|
-| `/` | Alle Watcher der Flotte, Erreichbarkeit, Routenprobleme und Alter des letzten Snapshots. Die Suche findet Namen und IDs. Der Filter „Needs attention“ zeigt nicht erreichbare Watcher, Watcher im Zustand „Degraded“ und Watcher mit Routenproblemen. |
-| `/watchers/<watcher-id>/` | Übersicht, Router, Dienste, Peers und jüngste Aktivitäten des ausgewählten Watchers. |
-| `/docs/labels` | Referenz für Routing-Labels und Laufzeitvariablen nach Diensttyp mit Suche, kopierbaren Compose-Beispielen und Traefik-Migration. |
-| `/docs/agent.md` | Download der Markdown-Anleitung für KI-Modelle. |
+| `/` | Every watcher in the fleet, its reachability, any route problems, and the age of its latest snapshot. Search by name or ID. The **Needs attention** filter shows unreachable or **Degraded** watchers and watchers with route problems. |
+| `/watchers/<watcher-id>/` | Overview, routers, services, peers, and recent activity for the selected watcher. |
+| `/docs/labels` | Searchable reference for routing labels and runtime variables by service type, with copyable Compose examples and Traefik migration guidance. |
+| `/docs/agent.md` | Download the Markdown guide for AI models. |
 
-Die Fleet-Ansicht liest die Snapshots serverseitig. Docker- und NetBird-Rohantworten bleiben im jeweiligen Watcher. Der Browser erhält nur ausgewählte Felder. Die Routenansicht bezeichnet die NetBird-Anmeldung als SSO. Zugangsdaten, interne Header-Schlüssel und Rohdaten aus Labels oder Laufzeitvariablen bleiben aus dem Snapshot. Alle Antworten sind schreibgeschützt und erhalten `Cache-Control: no-store`. [Statusaustausch und Wahl](FLEET.md#gemeinsames-dashboard)
+The fleet view reads snapshots on the server. Raw Docker and NetBird responses stay on each watcher. The browser receives a selected set of fields. The route view calls NetBird sign-in **SSO**. Snapshots exclude credentials, internal header keys, and raw label or runtime variable data. All dashboard endpoints are read-only and return `Cache-Control: no-store`. [Status exchange and election](FLEET.md#shared-dashboard)
 
-## Zugriff
+## Access
 
-Der NetBird-Proxy erzwingt die konfigurierte SSO-Anmeldung oder die Freigabe über NetBird-Peer-Gruppen. Er schreibt bei der Weiterleitung den geheimen, pro Watcher gespeicherten Upstream-Header. Der nur an Loopback gebundene Dashboard-Listener verlangt genau einen gültigen Header. Die Daten- und Dokumentationsansichten setzen zusätzlich eine gültige Wahl-Lease voraus. Die Watcher sprechen für den Datenaustausch mTLS über ihren integrierten NetBird-Agenten auf TCP-Port `49153`. [NetBird-Authentifizierung](https://docs.netbird.io/manage/reverse-proxy/authentication)
+The NetBird proxy enforces the configured SSO sign-in or access through NetBird peer groups. When forwarding a request, it adds the secret upstream header stored for that watcher. The dashboard listener binds to loopback and requires exactly one valid header. Data and documentation views also require a valid leader lease. Watchers exchange data over mTLS through their integrated NetBird agents on TCP port `49153`. [NetBird authentication](https://docs.netbird.io/manage/reverse-proxy/authentication)
 
-## Wechsel vom bisherigen Dashboard
+## Migrating from the previous dashboard
 
-Ersetze `DASHBOARD_DOMAIN_SUFFIX` auf allen beteiligten Watchern durch dieselbe feste `DASHBOARD_DOMAIN`. Die vorhandenen Volumes bleiben gekoppelt. Beim Abgleich baut jeder Watcher seine bisherigen einzeln verwalteten Dashboard-Dienste ab. Die Fleet-Domain erhält anschließend einen gemeinsam verwalteten Dienst. Eine manuell belegte Domain muss vor der Initialisierung für das Fleet-Dashboard freigegeben sein. Die Abschaltung des letzten Watchers beendet die Auslieferung. Der gemeinsame NetBird-Dienst bleibt für den Wiederanlauf bestehen.
+Replace `DASHBOARD_DOMAIN_SUFFIX` on all participating watchers with the same fixed `DASHBOARD_DOMAIN`. Keep the existing volumes attached. During reconciliation, each watcher removes its previous individually managed dashboard services. The fleet then publishes its domain through a shared service. If a manually configured service occupies the fleet domain, free the domain before initializing the dashboard. When the last watcher stops, the dashboard stops serving requests. The shared NetBird service remains in place for the next startup.

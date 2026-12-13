@@ -1,18 +1,92 @@
+<div align="center">
+
 # NetBird Watcher
 
-NetBird Watcher ist ein unabhängiges Community-Projekt für Docker Compose und Coolify. Der Rust-Dienst veröffentlicht unterstützte HTTP-Routen, TLS-Passthrough mit optionalem PROXY Protocol v2 und explizit deklarierte TCP- und UDP-Dienste über den NetBird Reverse Proxy. Beim Entfernen von Containern räumt er seine Einträge wieder auf. Ein schreibgeschütztes Web-Dashboard zeigt die erkannten Dienste, den Routing-Zustand und die Sicht des integrierten NetBird-Peers.
+**Publish Docker and Coolify services through the NetBird Reverse Proxy.**
 
-## Architektur
+Declare routes on your containers. Watcher discovers them, connects the backends over NetBird, and reconciles the proxy as containers change.
 
-Pro Docker-Host läuft ein Watcher-Container in einem Infrastruktur-Stack. Er enthält den offiziellen NetBird-Agenten im Userspace, reserviert zur Laufzeit ein Subnetz und legt in Docker die interne Bridge `netbird-ingress` für freigegebene Apps an. Der Host benötigt keinen installierten NetBird-Client. Die Apps und das Dashboard benötigen keine veröffentlichten Docker-Ports. [Flottenbetrieb](FLEET.md#automatische-bridge)
+[![CI](https://github.com/Scartzz/netbird-watcher/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Scartzz/netbird-watcher/actions/workflows/ci.yml)
+[![Apache 2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Container images on GHCR](https://img.shields.io/badge/container-GHCR-24292f)](https://github.com/users/Scartzz/packages/container/package/netbird-watcher)
 
-Der Watcher liest Routing-Labels oder die gleichwertigen Laufzeitvariablen mit dem Präfix `NETBIRD_WATCHER_LABEL__` am Zielcontainer. Der Proxy erreicht die Docker-Anwendungen über einzelne IPv4-Hostressourcen und den integrierten Peer. HTTPS-Dienste nutzen bestehende Coolify- und Traefik-HTTP-Labels oder eine direkte Deklaration mit `netbird.https.*`. Beide Varianten unterstützen NetBird-SSO und weitere Zugriffsmethoden. TLS-Passthrough und rohe TCP- oder UDP-Dienste werden über `netbird.tls.*`, `netbird.tcp.*` beziehungsweise `netbird.udp.*` öffentlich bereitgestellt. Die veröffentlichten Domains zeigen auf den vorhandenen NetBird-Proxy. [Routing per Umgebungsvariablen](OPERATIONS.md#routing-per-umgebungsvariablen) · [Traefik-Kompatibilität](TRAEFIK-COMPATIBILITY.md) · [HTTPS-Labels](OPERATIONS.md#https-mit-netbird-labels) · [TLS-Passthrough](OPERATIONS.md#tls-passthrough) · [TCP-Veröffentlichung](OPERATIONS.md#rohe-tcp-veröffentlichung) · [UDP-Veröffentlichung](OPERATIONS.md#rohe-udp-veröffentlichung)
+[Quick start](#quick-start) · [Routing labels](TRAEFIK-COMPATIBILITY.md) · [Operations](OPERATIONS.md) · [Fleet dashboard](DASHBOARD.md)
 
-## Nutzung und Build
+*An independent community project for NetBird.*
 
-Das Compose-Beispiel startet Watcher und Test-App in getrennten Projekten. Es beschreibt die Erstregistrierung des Peers und die Konfiguration für einen vorhandenen NetBird-Account. Der Watcher ermittelt für jede Domain den zuständigen Proxy-Cluster. [Compose-Beispiel](examples/README.md)
+</div>
 
-Im Stammverzeichnis des Watchers verwenden die folgenden Befehle Rust 1.93.0. Die Rust-Tests arbeiten mit lokalen Daten und Mocks. Für diese Implementierung stehen die statischen Prüfungen und Mock-Tests zur Verfügung. Die Abnahme mit laufendem Docker und NetBird ist in [PLAN.md](PLAN.md) beschrieben.
+## What you can do
+
+- **Publish from Compose or Coolify.** Use direct `netbird.*` labels, their runtime environment equivalents, or supported Traefik labels already present on your containers.
+- **Expose the right protocol.** Publish HTTPS with TLS termination at NetBird, TLS passthrough with optional PROXY protocol v2, or raw TCP and UDP listeners.
+- **Control access at the proxy.** HTTPS can use NetBird SSO, PIN, Basic Auth, or private peer access. Supported modes also accept CIDR, country, and CrowdSec filters.
+- **Run one Watcher per Docker host.** The container runs its own NetBird agent. The proxy reaches app containers through an automatically managed Docker bridge without published host ports.
+- **See your fleet in one place.** A shared, read-only dashboard shows routes, backends, errors, and Watchers. Each Watcher also has a detail page on the same dashboard domain.
+
+## Quick start
+
+You need a Linux Docker host with Compose, a NetBird account with a running Reverse Proxy, and a NetBird API token for the Watcher. Prepare a proxy domain and its DNS records for each service you want to publish. The dashboard needs its own domain if enabled. [Prerequisites and API permissions](OPERATIONS.md#prerequisites)
+
+### 1. Start the Watcher
+
+Clone this repository and open `examples/compose.watcher.yaml`. Set `NETBIRD_MANAGEMENT_URL` and, if you want the dashboard, `DASHBOARD_DOMAIN`. Supply `NETBIRD_API_TOKEN` through the deployment environment. Authenticate Docker with GHCR if the package is private. [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
+
+```sh
+WATCHER_IMAGE=ghcr.io/scartzz/netbird-watcher:0.1.0 \
+  docker compose -f examples/compose.watcher.yaml up -d --no-build --pull always
+
+docker compose -f examples/compose.watcher.yaml exec watcher netbird-watcher status
+```
+
+The Watcher registers its embedded NetBird peer and allocates its ingress bridge. The example uses SSO for the dashboard. The Docker socket grants privileged access to the host. [Deployment example](examples/README.md) · [Docker access and required API permissions](OPERATIONS.md)
+
+### 2. Publish a service
+
+Add this service to a separate Compose project and replace the example domain with one served by your NetBird Proxy. Start it with `docker compose up -d`. The browser connects to the HTTPS proxy. The proxy uses HTTP on container port `80`.
+
+```yaml
+services:
+  web:
+    image: traefik/whoami:v1.11.0
+    labels:
+      netbird.https.web.domain: "app.example.com"
+      netbird.https.web.target_port: "80"
+      netbird.https.web.target_scheme: "http"
+      netbird.https.web.access: "sso"
+```
+
+Omit `access` to publish a compatible route publicly. For an app with existing Coolify labels, see [Traefik compatibility](TRAEFIK-COMPATIBILITY.md). For a Coolify database or a service configured through runtime variables, see [environment-based routing](OPERATIONS.md#routing-with-environment-variables).
+
+## How it works
+
+```mermaid
+flowchart LR
+    Client --> Proxy[NetBird Reverse Proxy]
+    Proxy -->|NetBird overlay| Peer[Embedded NetBird peer]
+    Peer -->|Managed Docker bridge| Backend[App container]
+    Docker[Docker metadata] -.-> Watcher[NetBird Watcher]
+    Watcher -.->|Reconciles services and routes| Management[NetBird management]
+    Management -.-> Proxy
+```
+
+The Watcher publishes selected Docker IPs as individual `/32` resources. It stores ownership locally and repairs configuration drift on services it owns. If another Watcher already owns a domain or a conflicting listener, the new declaration stays blocked. [Architecture](ARCHITECTURE.md) · [Fleet operation](FLEET.md)
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Labels and Traefik compatibility](TRAEFIK-COMPATIBILITY.md) | Direct labels, runtime variables, protocol options, and supported legacy rules |
+| [Operations](OPERATIONS.md) | API access, error pages, recovery, logging, and cleanup |
+| [Compose examples](examples/README.md) | Run the Watcher and an example application on separate Compose projects |
+| [Dashboard](DASHBOARD.md) | Fleet navigation, access, and migration from individual dashboards |
+| [Fleet operation](FLEET.md) | Automatic subnet allocation, ownership boundaries, and shared dashboards |
+| [Label migration prompt](NETBIRD-LABELS-AGENT.md) | Generate direct labels or translate an existing Traefik deployment |
+| [NetBird feature requests](NETBIRD-FEATURE-REQUESTS.md) | Current compatibility gaps and proposed upstream improvements |
+
+## Build and contribute
+
+Run the checks with the pinned Rust toolchain. The test suite uses local fixtures and mocks. [Integration acceptance criteria](PLAN.md#acceptance-criteria)
 
 ```sh
 cargo +1.93.0 fmt --all -- --check
@@ -21,16 +95,10 @@ cargo +1.93.0 test --locked
 docker build --tag netbird-watcher:local .
 ```
 
-Die GitHub-Workflows prüfen die Rust-Anwendung und die Compose-Beispiele. Ein Git-Tag `v<version>`, der zur Version in `Cargo.toml` passt, startet den Image-Release. GitHub-hosted Runner bauen amd64 und arm64 jeweils nativ. Nach beiden Builds veröffentlicht GitHub Actions den gemeinsamen Tag in GHCR einschließlich SBOM und Build-Provenienz. Für ein privates Paket benötigt `docker pull` Zugriff auf GHCR. Das Image bündelt die [Apache-2.0-Lizenz](LICENSE) des Watchers, die Lizenzhinweise der Rust-Abhängigkeiten, die vom NetBird-Projekt veröffentlichten Lizenzhinweise des gebündelten Clients und die Lizenzmetadaten der installierten Alpine-Pakete.
+To release an image, push a `v<version>` tag matching `Cargo.toml`. GitHub Actions builds and smoke-tests `linux/amd64` and `linux/arm64` on native hosted runners, then publishes a single GHCR tag with SBOM and build provenance. [Release workflow](.github/workflows/release.yml)
 
-## Dokumentation
+When reporting a problem, include your Docker and NetBird versions, the service type, and sanitized labels or logs. [Open an issue](https://github.com/Scartzz/netbird-watcher/issues/new)
 
-| Datei | Inhalt |
-|---|---|
-| [PLAN.md](PLAN.md) | Reihenfolge der Umsetzung, Testmatrix und Abnahmekriterien |
-| [ARCHITECTURE.md](ARCHITECTURE.md) | Datenpfad, NetBird-Objekte, Besitz und Verhalten bei Ausfällen |
-| [TRAEFIK-COMPATIBILITY.md](TRAEFIK-COMPATIBILITY.md) | Unterstützte Labels, Konfliktregeln und Migration |
-| [OPERATIONS.md](OPERATIONS.md) | Konfiguration, Betrieb, Logging, Wiederherstellung und Freigabe |
-| [DASHBOARD.md](DASHBOARD.md) | Ansichten, Datenquellen und geschützte Selbstveröffentlichung |
-| [FLEET.md](FLEET.md) | Betrieb mit Hunderten unabhängigen Instanzen, eindeutige IP-Bereiche und API-Last |
-| [NETBIRD-FEATURE-REQUESTS.md](NETBIRD-FEATURE-REQUESTS.md) | Entwürfe für fehlende native Reverse-Proxy-Funktionen |
+## License
+
+NetBird Watcher is licensed under [Apache 2.0](LICENSE). The container image also includes notices for the bundled NetBird client, Rust dependencies, and installed Alpine packages.

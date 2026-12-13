@@ -25,6 +25,7 @@ use std::{
 
 mod enrollment;
 mod ingress;
+pub(crate) use ingress::verify_active_marker;
 mod proxy_policy;
 pub use ingress::{IngressContention, check_managed_occupancy};
 pub use proxy_policy::PolicyFacts;

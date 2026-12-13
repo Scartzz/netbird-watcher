@@ -207,11 +207,27 @@ The UDP service is public. The proxy sends datagrams without a PROXY protocol he
 | `netbird-watcher check` | Reads configuration, Docker inventory, and available NetBird data and prints the intended plan and conflicts. The `proxy_clusters` field shows the resolved domain-to-cluster assignments. This command runs without starting an agent or writing data. Before the bridge allocation is confirmed, it reports `managed_bridge_pending`. Exit code `0` means a valid plan, `2` means rejected configuration or conflicts, and `1` means a read failed. |
 | `netbird-watcher status` | Prints the locally available sanitized state and its age. The container health check distinguishes a reachable Watcher process from readiness to route traffic. |
 | `netbird-watcher cleanup` | Uses saved IDs to list the Watcher's proxy services, host resources, and router that can be removed. Use `--apply` to delete them while reconciliation is stopped. Add `--delete-empty-network` to remove its Network after a final check that it is empty. This option requires a maintenance window with no concurrent changes to the Network. The command reports dependencies and objects owned by others. |
+| `netbird-watcher cleanup --full` | Previews the instance's owned NetBird objects, its peer ID, and the containers attached to its managed Docker ingress bridge. Add `--apply` for a full uninstall. |
 | `netbird-watcher recover --operation-id <id>` | Shows a blocked creation attempt and possible matches. After operator review, `--apply` allows reconciliation to retry. The command first checks that the conflicts in the expected account and parent object have been resolved. It updates the local journal. |
 
-Back up the Watcher and embedded NetBird agent state volumes together. For a permanent uninstall, run cleanup with the NetBird API reachable. You can then remove the retired peer identity separately in NetBird. Persistent API services stay in NetBird until cleanup removes them. [NetBird proxy service lifecycle](https://docs.netbird.io/manage/reverse-proxy/expose-from-cli#comparison-with-dashboard-services)
-
 To rotate the PAT, set the new token on all Watchers, verify that each instance can reconcile, and revoke the old token.
+
+### Uninstall a Watcher
+
+Run these commands in the running Watcher's Compose project. Keep the NetBird API reachable and avoid concurrent edits to the objects being removed.
+
+```sh
+docker compose exec watcher netbird-watcher cleanup --full
+docker compose exec watcher netbird-watcher cleanup --full --apply
+```
+
+The live command pauses reconciliation and stops the embedded agent before removing anything. The container stays running with reconciliation paused until its next restart. Run the same command again to retry an incomplete cleanup. For a stopped Watcher, use `docker compose run --rm --no-deps watcher cleanup --full --apply` with its original state volumes, Docker endpoint, and NetBird account.
+
+The command withdraws the instance's proxy services and removes its host resources and router. It disconnects running and stopped containers from the Watcher's managed `netbird-ingress` bridge, then deletes the bridge. It releases the empty NetBird Network or subnet reservation and removes the instance's fleet registration, generated setup keys, and embedded peer. The Docker operation needs permission to inspect containers and networks, disconnect endpoints, and remove the bridge. [NetBird peers API](https://docs.netbird.io/api/resources/peers#delete-a-peer)
+
+The command uses the recorded ownership and leaves routes owned by other Watchers or managed directly in NetBird in place. A dashboard shared by an active fleet can keep running on the remaining Watchers if they retain their voting majority. If the retiring peer still serves the shared dashboard, rerun cleanup once the fleet moves that service to another peer. The last registered Watcher can remove the fleet service and dedicated group and policy when their saved ownership and current target match. Use the original dashboard domain and access settings. [Fleet election and failover](FLEET.md#election-and-failover)
+
+Keep the state volumes if the command reports a conflict or incomplete teardown. Resolve the reported dependencies and rerun `cleanup --full --apply`. A create operation with an unconfirmed ID must be resolved before teardown to protect objects with uncertain ownership. A successful full cleanup clears local ownership, dashboard credentials, and the embedded agent profile. The next restart enrolls a fresh Watcher and reconciles the configured routes. For a permanent uninstall of a dedicated Watcher project, use `docker compose down --volumes` after cleanup succeeds.
 
 ## Manual changes in NetBird
 

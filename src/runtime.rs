@@ -19,16 +19,23 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INVENTORY_AGE: Duration = Duration::from_secs(60);
 const STATUS_SOCKET: &str = "status.sock";
+const CLEANUP_PAUSED: &str = "cleanup.paused";
+#[cfg(unix)]
+const CLEANUP_SOCKET: &str = "cleanup.sock";
+#[cfg(unix)]
+const CLEANUP_APPLY: &[u8] = b"netbird-watcher full cleanup apply v1\n";
 type LabelIssueKey = (String, Option<String>, Option<String>, String);
+type CleanupRequest = oneshot::Sender<Result<()>>;
 
 struct RuntimeStatus {
     last_inventory: Option<Instant>,
@@ -62,6 +69,7 @@ impl RuntimeStatus {
 
 pub async fn run(config: &Config, api: &dyn NetBirdApi) -> Result<()> {
     let (store, state) = Store::open(config.state_dir.clone()).await?;
+    clear_cleanup_pause(&config.state_dir).await?;
     if state == State::default() {
         for identity in ["config.json", "default.json"] {
             ensure!(
@@ -76,78 +84,279 @@ pub async fn run(config: &Config, api: &dyn NetBirdApi) -> Result<()> {
         );
     }
     let cancel = CancellationToken::new();
-    let signal = tokio::spawn(stop_on_signal(cancel.clone()));
     let (snapshot, view) =
         watch::channel(json!({"status":{"watcher_id":state.watcher_id(),"state":"starting"}}));
-    let local = start_local_status(&config.state_dir, view.clone(), cancel.clone()).await?;
-    let result = async {
-        let mut resolved_config = config.clone();
-        let mut bootstrap = Reconciler::new(api, config, &store, state);
-        if config.ingress_pool.is_some() {
-            let Some(cidr) = prepare_ingress(&mut bootstrap, &snapshot, &cancel).await else {
-                return Ok(());
-            };
-            resolved_config.network_cidr = Some(cidr);
-        } else {
-            bootstrap.bind().await?;
-        }
-        let state = bootstrap.state;
-        let identity = state.identity.as_ref().context("missing saved watcher identity")?;
-        let config = &resolved_config;
-        let watcher_id = identity.watcher.clone();
-        let mut agent = Agent::new(AgentConfig {
-            binary: config.agent_bin.clone(),
-            management_url: config.management_url.clone(),
-            state_dir: config.agent_dir.clone(),
-            hostname: identity.peer_name(),
-            command_timeout: Duration::from_secs(8),
-            fleet: matches!(config.dashboard, Ok(Some(_))),
-        });
-        let cidr = config.network_cidr.context("missing effective Docker bridge CIDR")?;
-        tracing::info!(watcher_id = %watcher_id, network = %config.policy.network, %cidr, "watcher started");
-        let mut reconciler = Reconciler::new(api, config, &store, state);
-        let fleet_cancel = cancel.child_token();
-        let fleet = async {
-            let dashboard = match config.dashboard.as_ref() {
-                Ok(Some(dashboard)) => dashboard,
-                Ok(None) => return,
-                Err(reason) => {
-                    tracing::error!(%reason, "dashboard configuration rejected");
-                    return;
-                }
-            };
-            let secret = match dashboard_secret(&config.state_dir.join("dashboard.secret")).await {
-                Ok(secret) => secret,
-                Err(error) => {
-                    tracing::error!(%error, "fleet dashboard cannot load its proxy credential");
-                    return;
-                }
-            };
-            let name = match DockerClient::connect(&config.docker_host).await {
-                Ok(docker) => docker.engine_hostname().await.ok(),
-                Err(_) => None,
-            }.unwrap_or_else(|| watcher_id.clone());
-            FleetRuntime {
-                api, config: dashboard, store: &store, state_dir: &config.state_dir,
-                watcher: &watcher_id, name, secret, snapshot: view, cancel: fleet_cancel.clone()
-            }.run().await;
-        };
-        let supervised = async {
-            let result = supervise(&mut reconciler, &mut agent, &snapshot, &cancel).await;
-            fleet_cancel.cancel();
-            result
-        };
-        let (result, ()) = tokio::join!(supervised, fleet);
-        let paused = agent.pause().await;
-        result.and(paused)
-    }.await;
+    let (send, mut requests) = mpsc::channel(1);
+    let cleanup = start_local_cleanup(&config.state_dir, send, cancel.clone()).await?;
+    let local = start_local_status(&config.state_dir, view, cancel.clone()).await;
+    let signal = tokio::spawn(stop_on_signal(cancel.clone()));
+    let (local, result) = match local {
+        Ok(task) => (
+            task,
+            run_with_cleanup(
+                config,
+                api,
+                &store,
+                state,
+                &snapshot,
+                &cancel,
+                &mut requests,
+            )
+            .await,
+        ),
+        Err(error) => (None, Err(error)),
+    };
     cancel.cancel();
+    drop(requests);
     signal.abort();
     if let Some(task) = local {
         task.abort();
     }
+    if let Some(task) = cleanup {
+        let _ = task.await;
+    }
     #[cfg(unix)]
-    let _ = tokio::fs::remove_file(config.state_dir.join(STATUS_SOCKET)).await;
+    {
+        let _ = tokio::fs::remove_file(config.state_dir.join(STATUS_SOCKET)).await;
+        let _ = tokio::fs::remove_file(config.state_dir.join(CLEANUP_SOCKET)).await;
+    }
+    result
+}
+
+async fn run_with_cleanup(
+    config: &Config,
+    api: &dyn NetBirdApi,
+    store: &Store,
+    state: State,
+    snapshot: &watch::Sender<Value>,
+    shutdown: &CancellationToken,
+    requests: &mut mpsc::Receiver<CleanupRequest>,
+) -> Result<()> {
+    let running = shutdown.child_token();
+    let mut agent = None;
+    let (active_result, first_request) = {
+        let active = run_active(config, api, store, state, &mut agent, snapshot, &running);
+        tokio::pin!(active);
+        tokio::select! {
+            biased;
+            Some(request) = requests.recv() => {
+                running.cancel();
+                cleanup_status(snapshot, "quiescing", None);
+                (active.await, Some(request))
+            }
+            result = &mut active => (result, None),
+        }
+    };
+    let Some(mut request) = first_request else {
+        return active_result.and(stop_agent(&mut agent).await);
+    };
+    if let Err(error) = active_result {
+        tracing::warn!(%error, "watcher reconciliation ended while pausing for cleanup");
+    }
+
+    let mut completed = false;
+    loop {
+        let result = if shutdown.is_cancelled() {
+            Err(anyhow::anyhow!("watcher is shutting down"))
+        } else if completed {
+            Ok(())
+        } else {
+            cleanup_status(snapshot, "quiescing", None);
+            let result = async {
+                let marker = persist_cleanup_pause(&config.state_dir).await;
+                stop_agent(&mut agent)
+                    .await
+                    .context("stop embedded NetBird agent before cleanup")?;
+                marker?;
+                ensure!(!shutdown.is_cancelled(), "watcher is shutting down");
+                cleanup_status(snapshot, "applying", None);
+                crate::operations::apply_full_cleanup(config, api, store).await
+            }
+            .await;
+            match &result {
+                Ok(()) => {
+                    completed = true;
+                    cleanup_status(snapshot, "complete", None);
+                }
+                Err(error) => cleanup_status(snapshot, "failed", Some(&error.to_string())),
+            }
+            result
+        };
+        let _ = request.send(result);
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            Some(next) = requests.recv() => request = next,
+        }
+    }
+    stop_agent(&mut agent).await
+}
+
+async fn stop_agent(agent: &mut Option<Agent>) -> Result<()> {
+    if let Some(agent) = agent.as_mut() {
+        agent.pause().await?;
+    }
+    *agent = None;
+    Ok(())
+}
+
+fn cleanup_status(snapshot: &watch::Sender<Value>, phase: &str, error: Option<&str>) {
+    let watcher = snapshot.borrow()["status"]["watcher_id"].clone();
+    snapshot.send_replace(json!({"status": {
+        "watcher_id": watcher,
+        "state": "cleanup_paused",
+        "ready": false,
+        "paused": true,
+        "cleanup": phase,
+        "error": error,
+        "message": "Reconciliation is paused. Restart the Watcher container to resume."
+    }}));
+}
+
+pub(crate) async fn persist_cleanup_pause(dir: &Path) -> Result<()> {
+    let path = dir.join(CLEANUP_PAUSED);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    match options.open(&path).await {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .await
+                    .context("protect watcher cleanup pause marker")?;
+            }
+            file.sync_all()
+                .await
+                .context("persist watcher cleanup pause marker")?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = tokio::fs::symlink_metadata(&path).await?;
+            ensure!(
+                metadata.is_file(),
+                "watcher cleanup pause marker is not a regular file"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                ensure!(
+                    metadata.permissions().mode() & 0o777 == 0o600,
+                    "watcher cleanup pause marker is not private"
+                );
+            }
+        }
+        Err(error) => return Err(error).context("create watcher cleanup pause marker"),
+    }
+    Ok(())
+}
+
+async fn clear_cleanup_pause(dir: &Path) -> Result<()> {
+    let path = dir.join(CLEANUP_PAUSED);
+    let metadata = match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("inspect watcher cleanup pause marker"),
+    };
+    ensure!(
+        metadata.is_file(),
+        "watcher cleanup pause marker is not a regular file"
+    );
+    tokio::fs::remove_file(path)
+        .await
+        .context("clear watcher cleanup pause marker on startup")
+}
+
+async fn run_active(
+    config: &Config,
+    api: &dyn NetBirdApi,
+    store: &Store,
+    state: State,
+    agent: &mut Option<Agent>,
+    snapshot: &watch::Sender<Value>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let mut resolved_config = config.clone();
+    let mut bootstrap = Reconciler::new(api, config, store, state);
+    if config.ingress_pool.is_some() {
+        let Some(cidr) = prepare_ingress(&mut bootstrap, snapshot, cancel).await else {
+            return Ok(());
+        };
+        resolved_config.network_cidr = Some(cidr);
+    } else {
+        bootstrap.bind().await?;
+    }
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let state = bootstrap.state;
+    let identity = state
+        .identity
+        .as_ref()
+        .context("missing saved watcher identity")?;
+    let config = &resolved_config;
+    let watcher_id = identity.watcher.clone();
+    let agent = agent.insert(Agent::new(AgentConfig {
+        binary: config.agent_bin.clone(),
+        management_url: config.management_url.clone(),
+        state_dir: config.agent_dir.clone(),
+        hostname: identity.peer_name(),
+        command_timeout: Duration::from_secs(8),
+        fleet: matches!(config.dashboard, Ok(Some(_))),
+    }));
+    let cidr = config
+        .network_cidr
+        .context("missing effective Docker bridge CIDR")?;
+    tracing::info!(watcher_id = %watcher_id, network = %config.policy.network, %cidr, "watcher started");
+    let mut reconciler = Reconciler::new(api, config, store, state);
+    let fleet_cancel = cancel.child_token();
+    let fleet = async {
+        if fleet_cancel.is_cancelled() {
+            return;
+        }
+        let dashboard = match config.dashboard.as_ref() {
+            Ok(Some(dashboard)) => dashboard,
+            Ok(None) => return,
+            Err(reason) => {
+                tracing::error!(%reason, "dashboard configuration rejected");
+                return;
+            }
+        };
+        let secret = match dashboard_secret(&config.state_dir.join("dashboard.secret")).await {
+            Ok(secret) => secret,
+            Err(error) => {
+                tracing::error!(%error, "fleet dashboard cannot load its proxy credential");
+                return;
+            }
+        };
+        let name = match DockerClient::connect(&config.docker_host).await {
+            Ok(docker) => docker.engine_hostname().await.ok(),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| watcher_id.clone());
+        FleetRuntime {
+            api,
+            config: dashboard,
+            store,
+            state_dir: &config.state_dir,
+            watcher: &watcher_id,
+            name,
+            secret,
+            snapshot: snapshot.subscribe(),
+            cancel: fleet_cancel.clone(),
+        }
+        .run()
+        .await;
+    };
+    let supervised = async {
+        let result = supervise(&mut reconciler, agent, snapshot, cancel).await;
+        fleet_cancel.cancel();
+        result
+    };
+    let (result, ()) = tokio::join!(supervised, fleet);
     result
 }
 
@@ -158,7 +367,7 @@ async fn prepare_ingress(
 ) -> Option<Ipv4Net> {
     let config = reconciler.config;
     let mut warning = None;
-    loop {
+    while !cancel.is_cancelled() {
         let attempt = async {
             let docker = DockerClient::connect(&config.docker_host).await?;
             let own_id = docker.watcher_container().await?;
@@ -193,10 +402,11 @@ async fn prepare_ingress(
             reconciler.complete_ingress(&bridge).await?;
             Ok::<_, anyhow::Error>(cidr)
         };
-        let result = tokio::select! {
-            _ = cancel.cancelled() => return None,
-            result = attempt => result,
-        };
+        // Let the current reservation and its journal commit finish before cleanup.
+        let result = attempt.await;
+        if cancel.is_cancelled() {
+            return None;
+        }
         match result {
             Ok(cidr) => return Some(cidr),
             Err(error) => {
@@ -226,12 +436,14 @@ async fn prepare_ingress(
             }
         }
     }
+    None
 }
 
 async fn scan_inventory(
     client: &DockerClient,
     reconciler: &Reconciler<'_>,
     cidr: Ipv4Net,
+    cancel: &CancellationToken,
 ) -> Result<DockerInventory> {
     let config = reconciler.config;
     let cidr_text = cidr.to_string();
@@ -239,9 +451,13 @@ async fn scan_inventory(
         .state
         .watcher_id()
         .context("missing saved watcher identity")?;
-    let inventory = client
-        .inventory(&config.policy.network, &cidr_text, watcher_id)
-        .await?;
+    let deadline = Instant::now() + SCAN_TIMEOUT;
+    let inventory = timeout(
+        SCAN_TIMEOUT,
+        client.inventory(&config.policy.network, &cidr_text, watcher_id),
+    )
+    .await
+    .context("Docker inventory timed out")??;
     if !config.policy.managed_ingress {
         return Ok(inventory);
     }
@@ -282,6 +498,11 @@ async fn scan_inventory(
         )
         .collect();
     for target in &targets {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            break;
+        }
+        // The individual Docker requests have deadlines. Finish an attachment
+        // already submitted before removing the managed ingress bridge.
         if let Err(error) = client
             .attach_managed_target(&inventory.network_id, cidr, target, &reserved)
             .await
@@ -289,9 +510,15 @@ async fn scan_inventory(
             tracing::debug!(container = %target, %error, "managed Docker attachment deferred");
         }
     }
-    let refreshed = client
-        .inventory(&config.policy.network, &cidr_text, watcher_id)
-        .await?;
+    if cancel.is_cancelled() {
+        return Ok(inventory);
+    }
+    let refreshed = timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        client.inventory(&config.policy.network, &cidr_text, watcher_id),
+    )
+    .await
+    .context("Docker inventory timed out")??;
     ensure!(
         refreshed.network_id == inventory.network_id,
         "managed Docker bridge ID changed during attachment",
@@ -366,10 +593,10 @@ async fn supervise(
         if let Some(client) = &docker
             && Instant::now() >= next_scan
         {
-            let current = tokio::select! {
-                _ = cancel.cancelled() => break,
-                result = timeout(Duration::from_secs(20), scan_inventory(client, reconciler, cidr)) => result.context("Docker inventory timed out").and_then(|result| result),
-            };
+            let current = scan_inventory(client, reconciler, cidr, cancel).await;
+            if cancel.is_cancelled() {
+                break;
+            }
             next_scan = Instant::now() + SCAN_INTERVAL;
             match current {
                 Ok(current) => {
@@ -445,6 +672,9 @@ async fn supervise(
                     )
                     .await
                 };
+                if cancel.is_cancelled() {
+                    break;
+                }
                 match result {
                     Ok(()) => {
                         let invalid_access = plan
@@ -526,6 +756,9 @@ async fn supervise(
                     .await?;
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            break;
         }
         tls_error_pages.retain(&reconciler.tls_error_domains());
         snapshot.send_replace(view(
@@ -897,6 +1130,180 @@ async fn stop_on_signal(cancel: CancellationToken) {
 }
 
 #[cfg(unix)]
+async fn start_local_cleanup(
+    dir: &Path,
+    requests: mpsc::Sender<CleanupRequest>,
+    shutdown: CancellationToken,
+) -> Result<Option<JoinHandle<()>>> {
+    use std::{
+        io::ErrorKind,
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixListener,
+    };
+
+    let path = dir.join(CLEANUP_SOCKET);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) => {
+            ensure!(
+                metadata.file_type().is_socket(),
+                "watcher cleanup socket path is not a socket"
+            );
+            tokio::fs::remove_file(&path)
+                .await
+                .context("remove stale watcher cleanup socket")?;
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect watcher cleanup socket"),
+    }
+    let listener = UnixListener::bind(&path).context("bind watcher cleanup socket")?;
+    let socket_owner = async {
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
+        Ok::<_, std::io::Error>(tokio::fs::symlink_metadata(&path).await?.uid())
+    }
+    .await;
+    let uid = match socket_owner {
+        Ok(uid) => uid,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(error).context("protect watcher cleanup socket");
+        }
+    };
+
+    Ok(Some(tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let mut stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, "local cleanup connection failed");
+                    sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            if !stream
+                .peer_cred()
+                .is_ok_and(|peer| matches!(peer.uid(), 0) || peer.uid() == uid)
+            {
+                continue;
+            }
+            let mut command = Vec::new();
+            let request = timeout(
+                Duration::from_secs(3),
+                (&mut stream)
+                    .take(CLEANUP_APPLY.len() as u64 + 1)
+                    .read_to_end(&mut command),
+            )
+            .await;
+            if !matches!(request, Ok(Ok(_))) || command != CLEANUP_APPLY {
+                continue;
+            }
+
+            let (reply, result) = oneshot::channel();
+            let outcome = if requests.send(reply).await.is_ok() {
+                result
+                    .await
+                    .context("watcher stopped before returning a cleanup result")
+                    .and_then(|outcome| outcome)
+            } else {
+                Err(anyhow::anyhow!("watcher is shutting down"))
+            };
+            let outcome = outcome.map_err(|error| error.to_string());
+            if let Ok(body) = serde_json::to_vec(&outcome) {
+                let _ = timeout(Duration::from_secs(3), stream.write_all(&body)).await;
+            }
+        }
+    })))
+}
+
+#[cfg(not(unix))]
+async fn start_local_cleanup(
+    _: &Path,
+    _: mpsc::Sender<CleanupRequest>,
+    _: CancellationToken,
+) -> Result<Option<JoinHandle<()>>> {
+    Ok(None)
+}
+
+/// Apply full cleanup through the running Watcher, if one is reachable.
+/// An absent or stale socket permits the caller to try taking the Store lock itself.
+#[cfg(unix)]
+pub async fn request_full_cleanup(state_dir: &Path) -> Result<bool> {
+    use std::{
+        io::ErrorKind,
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+    };
+
+    let path = state_dir.join(CLEANUP_SOCKET);
+    let metadata = match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("inspect watcher cleanup socket"),
+    };
+    ensure!(
+        metadata.file_type().is_socket() && metadata.permissions().mode() & 0o777 == 0o600,
+        "watcher cleanup socket is not a private Unix socket"
+    );
+    let mut stream = match timeout(Duration::from_secs(3), UnixStream::connect(&path))
+        .await
+        .context("connect to watcher cleanup socket timed out")?
+    {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error).context("connect to watcher cleanup socket"),
+    };
+    ensure!(
+        stream
+            .peer_cred()
+            .context("inspect watcher cleanup socket peer")?
+            .uid()
+            == metadata.uid(),
+        "watcher cleanup socket peer does not own the socket"
+    );
+    timeout(Duration::from_secs(3), async {
+        stream.write_all(CLEANUP_APPLY).await?;
+        stream.shutdown().await
+    })
+    .await
+    .context("write local cleanup request timed out")?
+    .context("write local cleanup request")?;
+
+    // The operation has been submitted. An error here never authorizes offline cleanup.
+    let mut body = Vec::new();
+    stream
+        .take(64 * 1024)
+        .read_to_end(&mut body)
+        .await
+        .context("read local cleanup result")?;
+    let outcome: std::result::Result<(), String> =
+        serde_json::from_slice(&body).context("invalid local cleanup result")?;
+    outcome.map_err(|reason| anyhow::anyhow!("{reason}"))?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+pub async fn request_full_cleanup(_: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(unix)]
 async fn start_local_status(
     dir: &Path,
     snapshot: watch::Receiver<Value>,
@@ -974,4 +1381,84 @@ async fn read_local_status(path: &Path) -> Result<Value> {
 #[cfg(not(unix))]
 async fn read_local_status(_: &Path) -> Result<Value> {
     anyhow::bail!("local watcher status requires a Unix socket")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct NoRemote;
+
+    #[async_trait::async_trait]
+    impl NetBirdApi for NoRemote {
+        async fn request(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            _: Option<Value>,
+        ) -> std::result::Result<Value, ApiError> {
+            panic!("unexpected remote call {method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_cleanup_holds_the_lock_and_persists_pause_until_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::from_lookup(|_| None).unwrap();
+        config.state_dir = dir.path().into();
+        config.agent_dir = dir.path().join("agent");
+        config.docker_host = format!("unix://{}/docker.sock", dir.path().display());
+        let (store, state) = Store::open(config.state_dir.clone()).await.unwrap();
+        let (send, mut requests) = mpsc::channel(1);
+        let shutdown = CancellationToken::new();
+        let (snapshot, view) = watch::channel(json!({"status": {"state": "starting"}}));
+        let cleanup = start_local_cleanup(&config.state_dir, send, shutdown.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = start_local_status(&config.state_dir, view, shutdown.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            let runtime = run_with_cleanup(
+                &config,
+                &NoRemote,
+                &store,
+                state,
+                &snapshot,
+                &shutdown,
+                &mut requests,
+            );
+            let client = async {
+                assert!(request_full_cleanup(&config.state_dir).await.unwrap());
+                let info = read_local_status(&config.state_dir.join(STATUS_SOCKET))
+                    .await
+                    .unwrap();
+                assert_eq!(info["status"]["state"], "cleanup_paused");
+                assert_eq!(info["status"]["cleanup"], "complete");
+                assert_eq!(info["status"]["paused"], true);
+                assert_eq!(info["status"]["ready"], false);
+                assert!(Store::open(config.state_dir.clone()).await.is_err());
+                assert!(request_full_cleanup(&config.state_dir).await.unwrap());
+                shutdown.cancel();
+            };
+            let (result, ()) = tokio::join!(runtime, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        cleanup.await.unwrap();
+        status.await.unwrap();
+
+        let marker = config.state_dir.join(CLEANUP_PAUSED);
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        clear_cleanup_pause(&config.state_dir).await.unwrap();
+        assert!(!marker.exists());
+    }
 }

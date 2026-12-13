@@ -29,6 +29,8 @@ mod election;
 pub(crate) mod registry;
 mod transport;
 
+pub(crate) use registry::cleanup_instance;
+
 use election::{Campaign, LEADER_TTL, Lease, Roster, Vote, VoteRequest, Voter};
 use registry::{Members, Registration};
 use transport::{AuthenticatedPeer, FleetTransport};
@@ -242,17 +244,15 @@ fn jitter(value: &str, max_seconds: u8) -> Duration {
 
 impl FleetRuntime<'_> {
     pub async fn run(self) {
-        let cancel = self.cancel.clone();
-        let result = tokio::select! {
-            _ = cancel.cancelled() => return,
-            result = self.run_inner() => result,
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.run_inner().await {
             tracing::error!(%error, watcher_id = self.watcher, "fleet dashboard unavailable");
         }
     }
 
     async fn run_inner(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
         ensure!(
             self.config.port != CONTROL_PORT,
             "dashboard port conflicts with fleet status port"
@@ -262,6 +262,9 @@ impl FleetRuntime<'_> {
             tokio::task::spawn_blocking(move || FleetTransport::load_or_create(&state_dir))
                 .await??,
         );
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
         let fingerprint = transport.fingerprint();
         let local = PeerState {
             voter: Default::default(),
@@ -313,7 +316,7 @@ impl FleetRuntime<'_> {
         let mut next_policy = Instant::now();
         let mut next_election = Instant::now();
         let mut last_warning = None::<(String, Instant)>;
-        loop {
+        while !self.cancel.is_cancelled() {
             let peer = {
                 let current = local.snapshot.borrow();
                 current["status"]["peer_id"]
@@ -382,6 +385,9 @@ impl FleetRuntime<'_> {
                 }
                 let registry_is_fresh =
                     last_registry.is_some_and(|last| last.elapsed() < REGISTRY_MAX_AGE);
+                if self.cancel.is_cancelled() {
+                    break;
+                }
                 if registry_is_fresh {
                     let roster_view = members.borrow().clone();
                     let ready_since = bootstrapped_at.context("missing fleet registry start")?;
@@ -423,10 +429,16 @@ impl FleetRuntime<'_> {
                             ),
                         }
                     }
+                    if self.cancel.is_cancelled() {
+                        break;
+                    }
                     if let Some(election) = election.as_mut() {
                         election
                             .seek_lease(&local, &transport, &roster_view, self.watcher)
                             .await?;
+                        if self.cancel.is_cancelled() {
+                            break;
+                        }
                         if let Some((deadline, wall)) = election.deadline() {
                             if Instant::now() >= election.next_verify {
                                 let outcome = tokio::time::timeout(
@@ -478,6 +490,7 @@ impl FleetRuntime<'_> {
                         }
                     }
                     if now >= next_policy
+                        && !self.cancel.is_cancelled()
                         && election
                             .as_ref()
                             .is_some_and(|election| election.deadline().is_some())
@@ -530,6 +543,8 @@ impl FleetRuntime<'_> {
                 });
             }
             tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => break,
                 result = tasks.join_next() => {
                     result.context("fleet tasks stopped")??.context("fleet task failed")?;
                     anyhow::bail!("fleet task stopped");
@@ -537,6 +552,9 @@ impl FleetRuntime<'_> {
                 _ = sleep(QUORUM_INTERVAL) => {}
             }
         }
+        // Finish the bounded registry operation before dropping the local listeners.
+        tasks.shutdown().await;
+        Ok(())
     }
 }
 

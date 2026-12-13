@@ -3,12 +3,51 @@ use crate::state::SetupKeyEnrollment;
 use anyhow::{Context, Result, ensure};
 use reqwest::Method;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const SETUP_KEYS: &str = "/api/setup-keys";
 const EXPIRY_SECONDS: u32 = 86_400;
 const NAME_NONCE_LENGTH: usize = 32;
 
 impl Reconciler<'_> {
+    pub(crate) async fn cleanup_enrollment_keys(&mut self) -> Result<()> {
+        let identity = self
+            .state
+            .identity
+            .as_ref()
+            .context("missing local watcher identity for enrollment cleanup")?;
+        verify_identity(&self.state, self.config, &identity.account)?;
+        let prefix = format!("{}-enrollment-", identity.peer_name());
+        let catalog = self.api.request(Method::GET, SETUP_KEYS, None).await?;
+        let keys = owned_enrollment_keys(&prefix, self.state.setup_key.as_ref(), &catalog)?;
+        if !keys.is_empty() {
+            self.cache.remove(SETUP_KEYS);
+            self.mutation_reads.remove(SETUP_KEYS);
+        }
+        for (id, name) in keys {
+            let path = item(SETUP_KEYS, id)?;
+            let key = match self.api.request(Method::GET, &path, None).await {
+                Ok(key) => key,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(
+                id_of(&key)? == id,
+                "NetBird setup key ID changed before cleanup"
+            );
+            verify_key_metadata(&key, name)?;
+            match self.api.request(Method::DELETE, &path, None).await {
+                Ok(_) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if self.state.setup_key.is_some() {
+            self.save_enrollment(None).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn enrollment_key(&mut self, local_profile: bool) -> Result<Option<String>> {
         if self.state.peer_id.is_some() {
             return Ok(None);
@@ -226,15 +265,68 @@ impl Reconciler<'_> {
 
 fn verify_saved_name(prefix: &str, name: &str) -> Result<()> {
     ensure!(
-        name.strip_prefix(prefix).is_some_and(|nonce| {
-            nonce.len() == NAME_NONCE_LENGTH
-                && nonce
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        }),
+        enrollment_name_matches(prefix, name),
         "invalid saved NetBird setup-key name"
     );
     Ok(())
+}
+
+fn enrollment_name_matches(prefix: &str, name: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|nonce| {
+        nonce.len() == NAME_NONCE_LENGTH
+            && nonce
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn owned_enrollment_keys<'a>(
+    prefix: &str,
+    saved: Option<&SetupKeyEnrollment>,
+    catalog: &'a Value,
+) -> Result<Vec<(&'a str, &'a str)>> {
+    let (saved_id, saved_name) = match saved {
+        Some(SetupKeyEnrollment::Ready { id, name, .. }) => {
+            item(SETUP_KEYS, id)?;
+            (Some(id.as_str()), Some(name.as_str()))
+        }
+        Some(SetupKeyEnrollment::Creating { name }) => (None, Some(name.as_str())),
+        None => (None, None),
+    };
+    if let Some(name) = saved_name {
+        verify_saved_name(prefix, name)?;
+    }
+
+    let entries = catalog
+        .as_array()
+        .context("invalid NetBird setup-key catalog during cleanup")?;
+    let mut ids = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    let mut owned = Vec::new();
+    for key in entries {
+        let id = id_of(key)?;
+        ensure!(ids.insert(id), "duplicate ID in NetBird setup-key catalog");
+        let name = key["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .context("NetBird setup-key catalog is missing a key name")?;
+        let pinned = saved_id == Some(id);
+        let named = saved_name == Some(name);
+        ensure!(
+            (!pinned || named) && (!named || saved_id.is_none() || pinned),
+            "saved NetBird setup-key ID and name no longer match"
+        );
+        if !enrollment_name_matches(prefix, name) {
+            continue;
+        }
+        ensure!(
+            names.insert(name),
+            "multiple NetBird setup keys share a watcher enrollment name"
+        );
+        verify_key_metadata(key, name)?;
+        owned.push((id, name));
+    }
+    Ok(owned)
 }
 
 fn verify_key_metadata(key: &Value, name: &str) -> Result<u64> {
@@ -275,4 +367,74 @@ fn valid_secret(secret: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PREFIX: &str = "watcher-sample-enrollment-";
+
+    fn setup_key(id: &str, nonce: char, used: u64) -> Value {
+        json!({
+            "id": id,
+            "name": format!("{PREFIX}{}", nonce.to_string().repeat(NAME_NONCE_LENGTH)),
+            "type": "one-off",
+            "usage_limit": 1,
+            "ephemeral": false,
+            "auto_groups": [],
+            "allow_extra_dns_labels": false,
+            "used_times": used,
+        })
+    }
+
+    #[test]
+    fn cleanup_selects_only_keys_matching_watcher_enrollment_identity() {
+        let current = setup_key("current", 'a', 0);
+        let used = setup_key("used", 'b', 1);
+        let mut expired = setup_key("expired", 'c', 0);
+        expired["valid"] = json!(false);
+        let invalid_nonce = setup_key("unrelated", 'x', 0);
+        let mut other_watcher = setup_key("different-watcher", 'd', 0);
+        other_watcher["name"] = json!(format!("watcher-other-enrollment-{}", "d".repeat(32)));
+        let mut changed_options = setup_key("changed-options", 'e', 0);
+        changed_options["auto_groups"] = json!(["group-other"]);
+        let saved = SetupKeyEnrollment::Ready {
+            id: "current".into(),
+            name: current["name"].as_str().unwrap().into(),
+            secret: "fixture".into(),
+        };
+        let catalog = json!([current, used, expired, invalid_nonce, other_watcher]);
+        let owned = owned_enrollment_keys(PREFIX, Some(&saved), &catalog).unwrap();
+        assert_eq!(
+            owned.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            ["current", "used", "expired"]
+        );
+        assert!(owned_enrollment_keys(PREFIX, None, &json!([changed_options])).is_err());
+    }
+
+    #[test]
+    fn cleanup_rejects_replaced_pinned_key_and_ambiguous_names() {
+        let original = setup_key("saved-key", 'a', 0);
+        let saved = SetupKeyEnrollment::Ready {
+            id: "saved-key".into(),
+            name: original["name"].as_str().unwrap().into(),
+            secret: "fixture".into(),
+        };
+        for replacement in [
+            setup_key("saved-key", 'b', 0),
+            setup_key("different-key", 'a', 0),
+        ] {
+            let catalog = json!([replacement]);
+            assert!(owned_enrollment_keys(PREFIX, Some(&saved), &catalog).is_err());
+        }
+        let catalog = json!([original, setup_key("duplicate-name", 'a', 0)]);
+        assert!(owned_enrollment_keys(PREFIX, None, &catalog).is_err());
+        let absent = json!([]);
+        assert!(
+            owned_enrollment_keys(PREFIX, Some(&saved), &absent)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

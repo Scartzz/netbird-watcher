@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
+    io::ErrorKind,
     net::Ipv4Addr,
     path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const STATE_FILE: &str = "state.sqlite3";
 
@@ -414,6 +415,51 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn reset_instance(&self, agent_dir: &Path) -> Result<()> {
+        let database = self.database.clone();
+        let agent_dir = agent_dir.to_owned();
+        let lock = self
+            ._lock
+            .try_clone()
+            .context("retain watcher lock during reset")?;
+        blocking(move || {
+            let _lock = lock;
+            let watcher_dir = database
+                .parent()
+                .context("missing watcher state directory")?;
+            let root = reset_directory(watcher_dir)?.context("missing watcher state directory")?;
+            ensure!(
+                root == watcher_dir,
+                "watcher state directory changed before reset"
+            );
+            let agent_dir = reset_directory(&agent_dir)?;
+
+            let mut conn = Connection::open_with_flags(
+                &database,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .context("open watcher database for reset")?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            conn.pragma_update(None, "secure_delete", "ON")?;
+
+            if let Some(agent_dir) = agent_dir {
+                remove_instance_files(&agent_dir, agent_instance_file)?;
+            }
+            remove_instance_files(&root, watcher_instance_file)?;
+
+            let document = serde_json::to_string(&State::default())?;
+            let tx = conn.transaction()?;
+            let rows = tx.execute(
+                "UPDATE watcher_state SET document = ?1 WHERE id = 1",
+                params![document],
+            )?;
+            ensure!(rows == 1, "watcher state row is missing");
+            tx.execute("DELETE FROM fleet_anchors", [])?;
+            tx.commit().context("commit watcher instance reset")
+        })
+        .await
+    }
+
     pub(crate) async fn fleet_anchor(&self, domain: &str) -> Result<Option<FleetAnchor>> {
         let database = self.database.clone();
         let domain = domain.to_owned();
@@ -458,6 +504,134 @@ impl Store {
             Ok(())
         }).await
     }
+}
+
+fn reset_directory(path: &Path) -> Result<Option<PathBuf>> {
+    let path: PathBuf = path.components().collect();
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("inspect instance state directory"),
+    };
+    ensure!(metadata.is_dir(), "instance state path must be a directory");
+    let canonical = path
+        .canonicalize()
+        .context("resolve instance state directory")?;
+    ensure!(
+        canonical.parent().is_some(),
+        "cannot reset the filesystem root"
+    );
+    #[cfg(unix)]
+    {
+        let checked = canonical.symlink_metadata()?;
+        ensure!(
+            checked.is_dir() && checked.dev() == metadata.dev() && checked.ino() == metadata.ino(),
+            "instance state directory changed before reset"
+        );
+    }
+    Ok(Some(canonical))
+}
+
+fn remove_instance_files(directory: &Path, is_managed: impl Fn(&str) -> bool) -> Result<()> {
+    for entry in directory
+        .read_dir()
+        .context("list instance state directory")?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(&is_managed) {
+            continue;
+        }
+        let path = directory.join(name);
+        let kind = match path.symlink_metadata() {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("inspect managed instance entry"),
+        };
+        #[cfg(unix)]
+        let socket = kind.is_socket();
+        #[cfg(not(unix))]
+        let socket = false;
+        ensure!(
+            kind.is_file() || kind.is_symlink() || socket,
+            "managed instance entry is not a file or socket: {}",
+            path.display()
+        );
+        // Removing a leaf symlink unlinks it without opening its target.
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("remove {}", path.display())),
+        }
+    }
+    #[cfg(unix)]
+    File::open(directory)
+        .and_then(|dir| dir.sync_all())
+        .context("sync instance state directory")?;
+    Ok(())
+}
+
+fn watcher_instance_file(name: &str) -> bool {
+    matches!(
+        name,
+        "dashboard.secret" | "dashboard.new" | "fleet-identity.json"
+    ) || name
+        .strip_prefix(".fleet-identity-")
+        .and_then(|name| name.strip_suffix(".new"))
+        .is_some_and(|suffix| {
+            suffix.len() == 48
+                && suffix
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+fn agent_instance_file(name: &str) -> bool {
+    const JSON_FILES: &[&str] = &[
+        "config.json",
+        "default.json",
+        "active_profile.json",
+        "default.prefs.json",
+        "default.state.json",
+        "state.json",
+    ];
+    JSON_FILES.contains(&name)
+        || matches!(name, "netbird.sock" | "client.log")
+        // NetBird writes JSON atomically using Go's decimal CreateTemp suffix.
+        || name.strip_prefix('.').is_some_and(|name| {
+            JSON_FILES.iter().any(|&file| {
+                name.strip_suffix(file).is_some_and(|nonce| {
+                    !nonce.is_empty()
+                        && nonce.bytes().all(|byte| byte.is_ascii_digit())
+                        && nonce.parse::<u32>().is_ok()
+                })
+            })
+        })
+        || agent_log_backup(name)
+}
+
+fn agent_log_backup(name: &str) -> bool {
+    let Some(name) = name.strip_prefix("client-") else {
+        return false;
+    };
+    let name = name
+        .strip_suffix(".gz.tmp")
+        .or_else(|| name.strip_suffix(".gz"))
+        .unwrap_or(name);
+    let stamp = name
+        .strip_suffix("-size.log")
+        .or_else(|| name.strip_suffix("-time.log"))
+        .or_else(|| name.strip_suffix(".log"));
+    // Timberjack uses this fixed timestamp shape, with a reason on current releases.
+    stamp.is_some_and(|stamp| {
+        stamp.len() == 23
+            && stamp.bytes().enumerate().all(|(index, byte)| match index {
+                4 | 7 | 13 | 16 => byte == b'-',
+                10 => byte == b'T',
+                19 => byte == b'.',
+                _ => byte.is_ascii_digit(),
+            })
+    })
 }
 
 #[cfg(unix)]
@@ -524,6 +698,126 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reset_instance_removes_owned_files_and_state_while_keeping_the_lock() {
+        let watcher = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(watcher.path().to_owned()).await.unwrap();
+        let state = State {
+            identity: Some(Identity {
+                watcher: "instance".into(),
+                management: "https://netbird.example.org".into(),
+                account: "account-a".into(),
+            }),
+            peer_id: Some("peer-a".into()),
+            ..State::default()
+        };
+        store.save(&state).await.unwrap();
+        store
+            .pin_fleet_anchor(
+                "dashboard.example.org",
+                &FleetAnchor {
+                    service_id: "service-a".into(),
+                    cluster: "proxy.example.org".into(),
+                    voters: vec!["peer-a".into()],
+                },
+            )
+            .await
+            .unwrap();
+
+        let fleet_stage = format!(".fleet-identity-{}.new", "a".repeat(48));
+        let watcher_files = [
+            "dashboard.secret",
+            "dashboard.new",
+            "fleet-identity.json",
+            &fleet_stage,
+        ];
+        let preserved = [
+            "status.sock",
+            "cleanup.sock",
+            "cleanup.paused",
+            "other.json",
+        ];
+        for name in watcher_files.iter().chain(&preserved) {
+            fs::write(watcher.path().join(name), b"fixture").unwrap();
+        }
+        let agent_files = [
+            "config.json",
+            "default.json",
+            "active_profile.json",
+            "default.prefs.json",
+            "default.state.json",
+            "state.json",
+            ".123456789config.json",
+            "netbird.sock",
+            "client.log",
+            "client-2026-06-17T18-30-00.000-size.log.gz",
+            "client-2026-06-17T18-30-00.000-time.log.gz.tmp",
+        ];
+        let preserved_agent = ["client-debug.log", ".backupconfig.json", "other.json"];
+        for name in agent_files.iter().chain(&preserved_agent) {
+            fs::write(agent.path().join(name), b"fixture").unwrap();
+        }
+        fs::create_dir(agent.path().join("profiles.v1")).unwrap();
+        fs::write(agent.path().join("profiles.v1/unknown.json"), b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            let path = agent.path().join("config.json");
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(watcher.path().join("other.json"), path).unwrap();
+        }
+
+        store.reset_instance(agent.path()).await.unwrap();
+        store.reset_instance(agent.path()).await.unwrap();
+        assert_eq!(
+            Store::inspect(watcher.path()).await.unwrap(),
+            State::default()
+        );
+        assert!(
+            store
+                .fleet_anchor("dashboard.example.org")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(Store::open(watcher.path().to_owned()).await.is_err());
+        assert!(watcher.path().join("watcher.lock").is_file());
+        for name in watcher_files {
+            assert!(!watcher.path().join(name).exists(), "{name}");
+        }
+        for name in preserved {
+            assert_eq!(fs::read(watcher.path().join(name)).unwrap(), b"fixture");
+        }
+        for name in agent_files {
+            assert!(!agent.path().join(name).exists(), "{name}");
+        }
+        for name in preserved_agent {
+            assert_eq!(fs::read(agent.path().join(name)).unwrap(), b"fixture");
+        }
+        assert!(agent.path().join("profiles.v1/unknown.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_rejects_an_agent_directory_symlink_without_clearing_state() {
+        let watcher = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(watcher.path().to_owned()).await.unwrap();
+        let state = State {
+            peer_id: Some("peer-a".into()),
+            ..State::default()
+        };
+        store.save(&state).await.unwrap();
+        let profile = target.path().join("config.json");
+        fs::write(&profile, b"fixture").unwrap();
+        let symlink = watcher.path().join("agent");
+        std::os::unix::fs::symlink(target.path(), &symlink).unwrap();
+
+        assert!(store.reset_instance(&symlink).await.is_err());
+        assert_eq!(fs::read(profile).unwrap(), b"fixture");
+        assert_eq!(Store::inspect(watcher.path()).await.unwrap(), state);
+    }
 
     #[test]
     fn targets_default_to_inheriting_service_authentication() {

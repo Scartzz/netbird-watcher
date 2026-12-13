@@ -6,13 +6,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::{AuthConfig, Config, valid_id};
-use crate::docker::DockerClient;
+use crate::docker::{DockerClient, ManagedBridgeCleanup};
 use crate::labels;
 use crate::netbird::{ApiError, NetBirdApi};
 use crate::reconcile::{
     PolicyFacts, Reconciler, account, check_managed_occupancy, check_networks, matches_pending,
-    object_collection, verify_identity, verify_resource, verify_router, verify_service,
-    verify_service_cluster,
+    object_collection, verify_active_marker, verify_identity, verify_resource, verify_router,
+    verify_service, verify_service_cluster,
 };
 use crate::restrictions::AccessRestrictions;
 use crate::state::{Object, Pending, ServiceKind, State, Store, Verb};
@@ -261,7 +261,9 @@ pub async fn cleanup(
     api: &dyn NetBirdApi,
     apply: bool,
     delete_empty_network: bool,
+    full: bool,
 ) -> Result<()> {
+    let delete_empty_network = delete_empty_network || full;
     if !apply {
         let state = Store::inspect(&config.state_dir).await?;
         let account_id = account(api).await?;
@@ -269,8 +271,19 @@ pub async fn cleanup(
         let services = collection(api, Object::Service, None).await?;
         let (report, remote_network) = inspect_ownership(api, &state, &services).await?;
         let dependencies = cleanup_dependencies(&state, remote_network.as_ref(), &services)?;
+        let docker_ingress = if full && state.identity.is_some() {
+            let docker = DockerClient::connect(&config.docker_host).await?;
+            plan_docker_cleanup(&docker, config, &state)
+                .await?
+                .map(|plan| json!({"id": plan.id, "attached_containers": plan.endpoints}))
+        } else {
+            None
+        };
         print_json(&json!({
             "applied": false,
+            "full": full,
+            "docker_ingress": docker_ingress,
+            "peer_id": full.then_some(state.peer_id.as_deref()).flatten(),
             "owned": report.owned,
             "conflicts": report.conflicts,
             "pending_operations": state.pending.values().collect::<Vec<_>>(),
@@ -281,18 +294,73 @@ pub async fn cleanup(
         return Ok(());
     }
 
-    let snapshot = Store::inspect(&config.state_dir).await?;
-    ensure!(
-        snapshot.identity.is_some(),
-        "no saved NetBird ownership to clean up"
-    );
+    if full && crate::runtime::request_full_cleanup(&config.state_dir).await? {
+        return print_json(&json!({
+            "applied": true,
+            "full": true,
+            "local_state_reset": true,
+            "paused_until_restart": true,
+        }));
+    }
+
+    if !full {
+        let snapshot = Store::inspect(&config.state_dir).await?;
+        ensure!(
+            snapshot.identity.is_some(),
+            "no saved NetBird ownership to clean up"
+        );
+    }
     let (store, state) = Store::open(config.state_dir.clone()).await?;
+    if full {
+        crate::runtime::persist_cleanup_pause(&config.state_dir).await?;
+    }
+    apply_cleanup(config, api, &store, state, delete_empty_network, full).await
+}
+
+pub(crate) async fn apply_full_cleanup(
+    config: &Config,
+    api: &dyn NetBirdApi,
+    store: &Store,
+) -> Result<()> {
+    let state = Store::inspect(&config.state_dir).await?;
+    apply_cleanup(config, api, store, state, true, true).await
+}
+
+async fn check_reset_state(config: &Config) -> Result<()> {
+    for profile in ["config.json", "default.json"] {
+        ensure!(
+            !tokio::fs::try_exists(config.agent_dir.join(profile)).await?,
+            "NetBird agent profile exists without saved watcher ownership"
+        );
+    }
+    print_json(&json!({"applied": true, "full": true, "local_state_reset": true}))
+}
+
+async fn apply_cleanup(
+    config: &Config,
+    api: &dyn NetBirdApi,
+    store: &Store,
+    state: State,
+    delete_empty_network: bool,
+    full: bool,
+) -> Result<()> {
+    if full && state == State::default() {
+        return check_reset_state(config).await;
+    }
     ensure!(
         state.identity.is_some(),
         "no saved NetBird ownership to clean up"
     );
-    let mut reconciler = Reconciler::new(api, config, &store, state);
+    let mut reconciler = Reconciler::new(api, config, store, state);
     reconciler.bind().await?;
+    let docker_cleanup = if full {
+        check_full_cleanup(api, &reconciler.state).await?;
+        let docker = DockerClient::connect(&config.docker_host).await?;
+        let plan = plan_docker_cleanup(&docker, config, &reconciler.state).await?;
+        plan.map(|plan| (docker, plan))
+    } else {
+        None
+    };
     let mut failures = Vec::new();
     for domain in reconciler
         .state
@@ -336,9 +404,24 @@ pub async fn cleanup(
         tracing::warn!(%error, "could not remove owned router");
         failures.push("router".into());
     }
+    if full {
+        ensure!(
+            failures.is_empty()
+                && reconciler
+                    .state
+                    .pending
+                    .values()
+                    .all(|op| op.object == Object::Network),
+            "proxy, host resource or router cleanup is incomplete. Keep both state volumes and retry"
+        );
+        if let Some((docker, plan)) = docker_cleanup {
+            docker.remove_managed_bridge(&plan).await?;
+            tracing::info!(network = %plan.id, "removed managed Docker ingress bridge");
+        }
+    }
     if delete_empty_network
         && reconciler.state.network.is_some()
-        && let Err(error) = delete_network(api, &mut reconciler).await
+        && let Err(error) = delete_network(api, &mut reconciler, full).await
     {
         tracing::warn!(%error, "could not remove owned network");
         failures.push("network".into());
@@ -350,8 +433,32 @@ pub async fn cleanup(
         tracing::warn!(%error, "could not remove owned ingress claim");
         failures.push("ingress claim".into());
     }
+    if full {
+        ensure!(
+            failures.is_empty() && reconciler.state.pending.is_empty(),
+            "NetBird infrastructure cleanup is incomplete. Keep both state volumes and retry"
+        );
+        crate::fleet::cleanup_instance(
+            api,
+            store,
+            reconciler
+                .state
+                .watcher_id()
+                .context("missing local watcher identity")?,
+            reconciler.state.peer_id.as_deref(),
+            config.dashboard.as_ref().ok().and_then(Option::as_ref),
+        )
+        .await?;
+        reconciler.cleanup_enrollment_keys().await?;
+        delete_enrolled_peer(api, store, &mut reconciler.state).await?;
+        store.reset_instance(&config.agent_dir).await?;
+        tracing::info!("reset local watcher and agent state");
+    }
     print_json(&json!({
         "applied": true,
+        "full": full,
+        "local_state_reset": full,
+        "remaining_peer": reconciler.state.peer_id,
         "remaining_services": reconciler.state.services.keys().collect::<Vec<_>>(),
         "remaining_resources": reconciler.state.resources.keys().collect::<Vec<_>>(),
         "remaining_router": reconciler.state.router.as_ref().map(|r| &r.id),
@@ -366,7 +473,128 @@ pub async fn cleanup(
     Ok(())
 }
 
-async fn delete_network(api: &dyn NetBirdApi, reconciler: &mut Reconciler<'_>) -> Result<()> {
+async fn plan_docker_cleanup(
+    docker: &DockerClient,
+    config: &Config,
+    state: &State,
+) -> Result<Option<ManagedBridgeCleanup>> {
+    let owner = state
+        .watcher_id()
+        .context("missing local watcher identity")?;
+    let expected = if let Some(network) = &state.network {
+        Some((
+            Some(network.bridge.as_str()),
+            network.cidr.parse().context("invalid saved ingress CIDR")?,
+        ))
+    } else {
+        state
+            .ingress_claim
+            .as_ref()
+            .map(|claim| (claim.bridge.as_deref(), claim.cidr))
+    };
+    docker
+        .managed_bridge_cleanup_plan(&config.policy.network, owner, expected)
+        .await
+}
+
+async fn check_full_cleanup(api: &dyn NetBirdApi, state: &State) -> Result<()> {
+    let pending_creates: Vec<_> = state
+        .pending
+        .values()
+        .filter(|op| op.verb == Verb::Create)
+        .map(|op| &op.operation_id)
+        .collect();
+    ensure!(
+        pending_creates.is_empty(),
+        "resolve unconfirmed NetBird creations before full cleanup: {pending_creates:?}"
+    );
+    ensure!(
+        state.network.is_none() || state.ingress_claim.is_none(),
+        "the saved finalized Network and ingress reservation conflict"
+    );
+    if state.peer_id.is_none() {
+        let identity = state
+            .identity
+            .as_ref()
+            .context("missing local watcher identity")?;
+        let name = identity.peer_name();
+        let peers = api.request(Method::GET, "/api/peers", None).await?;
+        let peers = peers.as_array().context("invalid NetBird peer catalog")?;
+        ensure!(
+            !peers.iter().any(|peer| peer["name"] == name),
+            "a NetBird peer matches this watcher but its ID was never confirmed"
+        );
+    }
+    Ok(())
+}
+
+async fn delete_enrolled_peer(
+    api: &dyn NetBirdApi,
+    store: &Store,
+    state: &mut State,
+) -> Result<()> {
+    let Some(peer_id) = &state.peer_id else {
+        return Ok(());
+    };
+    ensure!(valid_id(peer_id), "invalid saved NetBird peer ID");
+    let path = format!("/api/peers/{peer_id}");
+    match api.request(Method::GET, &path, None).await {
+        Ok(peer) => {
+            ensure!(
+                remote_id(&peer)? == *peer_id,
+                "NetBird peer identity changed"
+            );
+            let services = collection(api, Object::Service, None).await?;
+            let references = services_referencing(&services, peer_id, &["peer"])?;
+            ensure!(
+                references.is_empty(),
+                "NetBird proxy services still reference this peer: {references:?}"
+            );
+            ensure_no_peer_policies(api, peer_id).await?;
+            match api.request(Method::DELETE, &path, None).await {
+                Ok(_) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(error.into()),
+            }
+            tracing::info!(peer_id, "removed enrolled NetBird peer");
+        }
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut next = state.clone();
+    next.peer_id = None;
+    store.save(&next).await?;
+    *state = next;
+    Ok(())
+}
+
+async fn ensure_no_peer_policies(api: &dyn NetBirdApi, peer_id: &str) -> Result<()> {
+    let policies = api.request(Method::GET, "/api/policies", None).await?;
+    let policies = policies
+        .as_array()
+        .context("invalid NetBird policy catalog")?;
+    for policy in policies {
+        let rules = policy["rules"]
+            .as_array()
+            .context("invalid NetBird policy rules")?;
+        ensure!(
+            !rules.iter().any(|rule| {
+                ["sourceResource", "destinationResource"]
+                    .iter()
+                    .any(|field| rule[field]["id"] == peer_id)
+            }),
+            "NetBird policy {} still references this peer",
+            remote_id(policy)?
+        );
+    }
+    Ok(())
+}
+
+async fn delete_network(
+    api: &dyn NetBirdApi,
+    reconciler: &mut Reconciler<'_>,
+    verify_marker: bool,
+) -> Result<()> {
     let network = reconciler
         .state
         .network
@@ -385,6 +613,17 @@ async fn delete_network(api: &dyn NetBirdApi, reconciler: &mut Reconciler<'_>) -
             remote_id(&remote)? == network.id,
             "network identity mismatch"
         );
+        if verify_marker {
+            verify_active_marker(
+                &remote,
+                &network.id,
+                reconciler
+                    .state
+                    .watcher_id()
+                    .context("missing local watcher identity")?,
+                network.cidr.parse()?,
+            )?;
+        }
         let policies = ids(&remote, "policies")?;
         ensure!(
             policies.is_empty(),
@@ -615,6 +854,14 @@ fn cleanup_dependencies(
 }
 
 fn referencing_services(services: &[Value], resource_id: &str) -> Result<BTreeSet<String>> {
+    services_referencing(services, resource_id, &["host", "subnet"])
+}
+
+fn services_referencing(
+    services: &[Value],
+    target_id: &str,
+    target_types: &[&str],
+) -> Result<BTreeSet<String>> {
     let mut dependencies = BTreeSet::new();
     for service in services {
         let targets = match service.get("targets") {
@@ -623,8 +870,8 @@ fn referencing_services(services: &[Value], resource_id: &str) -> Result<BTreeSe
             _ => bail!("NetBird service response has an invalid targets collection"),
         };
         if targets.iter().any(|target| {
-            matches!(field(target, "target_type"), Some("host" | "subnet"))
-                && field(target, "target_id") == Some(resource_id)
+            field(target, "target_type").is_some_and(|kind| target_types.contains(&kind))
+                && field(target, "target_id") == Some(target_id)
         }) {
             dependencies.insert(remote_id(service)?);
         }

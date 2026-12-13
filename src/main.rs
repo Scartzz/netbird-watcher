@@ -25,12 +25,17 @@ enum Command {
         #[arg(long)]
         ready: bool,
     },
-    /// Preview or remove owned NetBird objects after stopping the watcher.
+    /// Preview or remove objects owned by this watcher.
     Cleanup {
+        /// Make the requested changes. Without this flag, print a plan.
         #[arg(long)]
         apply: bool,
+        /// Also remove the empty NetBird Network and any ingress reservation.
         #[arg(long)]
         delete_empty_network: bool,
+        /// Remove the Watcher's resources and pause reconciliation until restart.
+        #[arg(long)]
+        full: bool,
     },
     /// Inspect or clear an ambiguous create operation after resolving conflicts.
     Recover {
@@ -70,7 +75,8 @@ async fn dispatch(command: Command, config: &Config) -> Result<bool> {
         Command::Cleanup {
             apply,
             delete_empty_network,
-        } => operations::cleanup(config, &api, apply, delete_empty_network).await?,
+            full,
+        } => operations::cleanup(config, &api, apply, delete_empty_network, full).await?,
         Command::Recover {
             operation_id,
             apply,

@@ -304,7 +304,7 @@ pub(super) fn verify_active_metadata(
     Ok(())
 }
 
-pub(super) fn verify_active_marker(
+pub(crate) fn verify_active_marker(
     value: &Value,
     id: &str,
     watcher: &str,

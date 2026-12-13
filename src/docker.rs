@@ -13,7 +13,8 @@ use bollard::{
     models::{
         ContainerConfig, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary,
         ContainerSummaryStateEnum, EndpointIpamConfig, EndpointSettings, HealthStatusEnum, Ipam,
-        IpamConfig, NetworkConnectRequest, NetworkCreateRequest, NetworkInspect,
+        IpamConfig, NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest,
+        NetworkInspect,
     },
     query_parameters::{EventsOptionsBuilder, ListContainersOptionsBuilder},
 };
@@ -81,6 +82,14 @@ impl Container {
 pub struct DockerInventory {
     pub network_id: String,
     pub containers: Vec<Container>,
+}
+
+pub(crate) struct ManagedBridgeCleanup {
+    pub(crate) id: String,
+    pub(crate) endpoints: BTreeSet<String>,
+    name: String,
+    owner: String,
+    cidr: Ipv4Net,
 }
 
 #[derive(Clone)]
@@ -381,6 +390,126 @@ impl DockerClient {
         self.connect_to_managed_bridge(&managed, &bridge, inspect, reserved)
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn managed_bridge_cleanup_plan(
+        &self,
+        name: &str,
+        owner: &str,
+        expected: Option<(Option<&str>, Ipv4Net)>,
+    ) -> Result<Option<ManagedBridgeCleanup>> {
+        ensure!(valid_reference(name), "invalid managed Docker bridge name");
+        ensure!(!owner.is_empty(), "managed Docker bridge owner is missing");
+        let expected_id = expected.and_then(|(id, _)| id);
+        if let Some(id) = expected_id {
+            ensure!(is_docker_id(id), "invalid saved Docker bridge ID");
+        }
+        let Some(bridge) = self.inspect_network(expected_id.unwrap_or(name)).await? else {
+            return Ok(None);
+        };
+        let Some((id, cidr)) = cleanup_bridge_identity(&bridge, name, owner, expected)? else {
+            return Ok(None);
+        };
+        let endpoints = cleanup_endpoint_ids(&bridge, id, &self.containers().await?)?;
+        Ok(Some(ManagedBridgeCleanup {
+            id: id.into(),
+            endpoints,
+            name: name.into(),
+            owner: owner.into(),
+            cidr,
+        }))
+    }
+
+    pub(crate) async fn remove_managed_bridge(&self, plan: &ManagedBridgeCleanup) -> Result<()> {
+        let expected = Some((Some(plan.id.as_str()), plan.cidr));
+        let Some(current) = self
+            .managed_bridge_cleanup_plan(&plan.name, &plan.owner, expected)
+            .await?
+        else {
+            return Ok(());
+        };
+        ensure!(
+            current.endpoints.is_subset(&plan.endpoints),
+            "new Docker endpoints joined the managed bridge during cleanup"
+        );
+        let mut errors = BTreeMap::new();
+        for id in current.endpoints {
+            let result = self.disconnect_managed_endpoint(&plan.id, &id, false).await;
+            if let Err(error) = result {
+                errors.insert(id, error);
+            }
+        }
+
+        // A stopped or concurrently removed container may have lost its endpoint even
+        // if Docker rejected or did not return the disconnect response.
+        let Some(mut remaining) = self
+            .managed_bridge_cleanup_plan(&plan.name, &plan.owner, expected)
+            .await?
+        else {
+            return Ok(());
+        };
+        ensure!(
+            remaining.endpoints.is_subset(&plan.endpoints),
+            "new Docker endpoints joined the managed bridge during cleanup"
+        );
+        let mut force_attempted = false;
+        for id in &remaining.endpoints {
+            if errors.contains_key(id) && self.inspect_if_present(id).await?.is_some() {
+                force_attempted = true;
+                match self.disconnect_managed_endpoint(&plan.id, id, true).await {
+                    Err(error) => {
+                        errors.insert(id.clone(), error);
+                    }
+                    Ok(()) => {
+                        errors.remove(id);
+                    }
+                }
+            }
+        }
+        if force_attempted {
+            let Some(refreshed) = self
+                .managed_bridge_cleanup_plan(&plan.name, &plan.owner, expected)
+                .await?
+            else {
+                return Ok(());
+            };
+            remaining = refreshed;
+        }
+        if let Some(id) = remaining.endpoints.first() {
+            if let Some(error) = errors.remove(id) {
+                return Err(docker_error(
+                    "disconnect managed Docker bridge endpoint",
+                    &error,
+                ));
+            }
+            bail!("Docker still reports attached managed bridge endpoints");
+        }
+
+        let result = self.docker.remove_network(&plan.id).await;
+        if self.inspect_network(&plan.id).await?.is_none() {
+            return Ok(());
+        }
+        match result {
+            Err(error) => Err(docker_error("remove managed Docker bridge", &error)),
+            Ok(()) => bail!("Docker still reports the managed bridge after removal"),
+        }
+    }
+
+    async fn disconnect_managed_endpoint(
+        &self,
+        bridge: &str,
+        container: &str,
+        force: bool,
+    ) -> std::result::Result<(), DockerError> {
+        self.docker
+            .disconnect_network(
+                bridge,
+                NetworkDisconnectRequest {
+                    container: container.into(),
+                    force: Some(force),
+                },
+            )
+            .await
     }
 
     /// Deliver coalesced hints. After every new subscription and loss of the stream,
@@ -700,6 +829,80 @@ fn gateway_ips(bridge: &NetworkInspect) -> Result<BTreeSet<Ipv4Addr>> {
     Ok(addresses)
 }
 
+fn cleanup_bridge_identity<'a>(
+    bridge: &'a NetworkInspect,
+    name: &str,
+    owner: &str,
+    expected: Option<(Option<&str>, Ipv4Net)>,
+) -> Result<Option<(&'a str, Ipv4Net)>> {
+    if let Some(id) = expected.and_then(|(id, _)| id) {
+        ensure!(
+            bridge.id.as_deref() == Some(id),
+            "saved Docker bridge resolved to a different network ID"
+        );
+    } else if bridge_owner(bridge) != Some(owner) {
+        return Ok(None);
+    }
+    let cidr = if let Some((_, cidr)) = expected {
+        cidr
+    } else {
+        let subnets = ipv4_subnets(bridge.ipam.as_ref())?;
+        let [cidr] = subnets.as_slice() else {
+            bail!("managed Docker bridge must have exactly one IPv4 subnet");
+        };
+        *cidr
+    };
+    let id = verify_managed_bridge(bridge, name, cidr, owner)?;
+    ensure!(is_docker_id(id), "invalid managed Docker bridge ID");
+    Ok(Some((id, cidr)))
+}
+
+fn cleanup_endpoint_ids(
+    bridge: &NetworkInspect,
+    id: &str,
+    summaries: &[ContainerSummary],
+) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    for container in bridge
+        .containers
+        .iter()
+        .flat_map(|endpoints| endpoints.keys())
+    {
+        ensure!(
+            is_docker_id(container),
+            "Docker bridge has an endpoint without a verified container ID"
+        );
+        ids.insert(container.clone());
+    }
+    for summary in summaries {
+        let networks = summary
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.networks.as_ref());
+        if networks.is_some_and(|networks| {
+            networks
+                .values()
+                .any(|endpoint| endpoint.network_id.as_deref() == Some(id))
+        }) {
+            let container = summary
+                .id
+                .as_ref()
+                .filter(|id| is_docker_id(id))
+                .context("invalid Docker bridge container ID")?;
+            ids.insert(container.clone());
+        }
+    }
+    Ok(ids)
+}
+
+fn bridge_owner(bridge: &NetworkInspect) -> Option<&str> {
+    bridge
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(NETWORK_OWNER_LABEL))
+        .map(String::as_str)
+}
+
 fn verify_managed_bridge<'a>(
     bridge: &'a NetworkInspect,
     name: &str,
@@ -707,12 +910,7 @@ fn verify_managed_bridge<'a>(
     owner: &str,
 ) -> Result<&'a str> {
     ensure!(
-        bridge.name.as_deref() == Some(name)
-            && bridge
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(NETWORK_OWNER_LABEL))
-                .is_some_and(|label| label == owner),
+        bridge.name.as_deref() == Some(name) && bridge_owner(bridge) == Some(owner),
         "Docker network name is already in use by a different owner",
     );
     ensure!(
@@ -1324,6 +1522,89 @@ mod tests {
             allocate_managed_ip(&network, cidr, false, &reserved).unwrap(),
             Ipv4Addr::new(10, 0, 0, 6)
         );
+    }
+
+    #[test]
+    fn teardown_bridge_requires_the_saved_identity_or_exact_owner_and_network() {
+        let id = "a".repeat(64);
+        let other_id = "b".repeat(64);
+        let bridge: NetworkInspect = serde_json::from_value(json!({
+            "Name": "netbird-ingress",
+            "Id": id,
+            "Scope": "local",
+            "Driver": "bridge",
+            "Internal": true,
+            "Labels": {"io.netbird-watcher.managed-by": "node-a"},
+            "IPAM": {"Config": [{"Subnet": "10.0.0.0/24"}]}
+        }))
+        .unwrap();
+        let cidr = "10.0.0.0/24".parse().unwrap();
+
+        for expected in [None, Some((None, cidr)), Some((Some(id.as_str()), cidr))] {
+            assert_eq!(
+                cleanup_bridge_identity(&bridge, "netbird-ingress", "node-a", expected).unwrap(),
+                Some((id.as_str(), cidr))
+            );
+        }
+        assert_eq!(
+            cleanup_bridge_identity(&bridge, "netbird-ingress", "node-b", None).unwrap(),
+            None
+        );
+        for (owner, expected_id, expected_cidr) in [
+            ("node-b", id.as_str(), cidr),
+            ("node-a", other_id.as_str(), cidr),
+            ("node-a", id.as_str(), "10.0.1.0/24".parse().unwrap()),
+        ] {
+            assert!(
+                cleanup_bridge_identity(
+                    &bridge,
+                    "netbird-ingress",
+                    owner,
+                    Some((Some(expected_id), expected_cidr)),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn teardown_combines_live_endpoints_and_persisted_stopped_attachments() {
+        let bridge_id = "a".repeat(64);
+        let running = "b".repeat(64);
+        let stopped = "c".repeat(64);
+        let foreign = "d".repeat(64);
+        let mut bridge: NetworkInspect = serde_json::from_value(json!({
+            "Containers": { (running.clone()): {"Name": "running"} }
+        }))
+        .unwrap();
+        let summaries: Vec<ContainerSummary> = serde_json::from_value(json!([
+            {
+                "Id": running,
+                "State": "running",
+                "NetworkSettings": {"Networks": {"netbird-ingress": {"NetworkID": bridge_id}}}
+            },
+            {
+                "Id": stopped,
+                "State": "exited",
+                "NetworkSettings": {"Networks": {"netbird-ingress": {"NetworkID": bridge_id}}}
+            },
+            {
+                "Id": foreign,
+                "State": "running",
+                "NetworkSettings": {"Networks": {"netbird-ingress": {"NetworkID": foreign}}}
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            cleanup_endpoint_ids(&bridge, &bridge_id, &summaries).unwrap(),
+            BTreeSet::from([running, stopped])
+        );
+        bridge
+            .containers
+            .as_mut()
+            .unwrap()
+            .insert(format!("ep-{foreign}"), Default::default());
+        assert!(cleanup_endpoint_ids(&bridge, &bridge_id, &summaries).is_err());
     }
 
     #[test]

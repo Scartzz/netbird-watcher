@@ -441,6 +441,298 @@ fn same_ids(left: &Value, right: &Value) -> bool {
     ids(left).is_some_and(|left| Some(left) == ids(right))
 }
 
+pub(crate) async fn cleanup_instance(
+    api: &dyn NetBirdApi,
+    store: &Store,
+    watcher: &str,
+    peer: Option<&str>,
+    dashboard: Option<&DashboardConfig>,
+) -> Result<()> {
+    ensure!(valid_watcher_id(watcher), "invalid saved fleet watcher ID");
+    let catalog = api.request(Method::GET, NETWORKS, None).await?;
+    let member = own_registration(&catalog, watcher)?;
+    if let Some((_, record)) = &member {
+        ensure!(
+            peer == Some(record.peer.as_str()),
+            "fleet registration does not match the saved watcher peer"
+        );
+    }
+    let Some(domain) = member
+        .as_ref()
+        .map(|(_, record)| record.domain.as_str())
+        .or_else(|| dashboard.map(|dashboard| dashboard.domain.as_str()))
+    else {
+        return Ok(());
+    };
+
+    if has_other_registrations(&catalog, domain, watcher)? {
+        if let Some((id, record)) = member {
+            remove_registration(api, &id, &record).await?;
+        }
+        return Ok(());
+    }
+
+    let scope = fleet_scope(domain);
+    let group_name = format!("netbird-watcher-fleet-{scope}");
+    let group = named_object(api, GROUPS, &group_name).await?;
+    let policy = named_object(api, POLICIES, &group_name).await?;
+    let anchor = store.fleet_anchor(domain).await?;
+    if let Some(anchor) = anchor {
+        ensure!(
+            valid_id(&anchor.service_id),
+            "invalid pinned fleet service ID"
+        );
+        let service_path = format!("{SERVICES}/{}", anchor.service_id);
+        let service = optional_item(api, &service_path).await?;
+        if service.is_some() || group.is_some() || policy.is_some() {
+            ensure!(
+                member.is_some() || anchor.voters.iter().any(|voter| voter == watcher),
+                "cannot verify this Watcher as the last member of fleet {domain}"
+            );
+            let peer = peer.context("cannot verify the saved peer for a sole fleet")?;
+            if let Some(service) = service {
+                let config = dashboard
+                    .filter(|dashboard| dashboard.domain == domain)
+                    .context("the original DASHBOARD_DOMAIN and access settings are required to clean the fleet service")?;
+                let port = member
+                    .as_ref()
+                    .map_or(config.port, |(_, record)| record.dashboard_port);
+                ensure!(
+                    inspect_anchor(config, &scope, &anchor.cluster, &service)? == anchor
+                        && service["targets"][0]["target_id"] == peer
+                        && service["targets"][0]["port"] == port,
+                    "the pinned fleet service no longer targets only this instance"
+                );
+                confirm_sole_registration(api, domain, watcher, member.as_ref()).await?;
+                delete_item(api, &service_path).await?;
+            }
+            cleanup_status_objects(api, domain, watcher, member.as_ref(), peer, group, policy)
+                .await?;
+        }
+    } else {
+        let services = api.request(Method::GET, SERVICES, None).await?;
+        ensure!(
+            group.is_none()
+                && policy.is_none()
+                && !rows(&services)?.iter().any(|entry| {
+                    entry["domain"] == domain
+                        && entry["name"].as_str().is_some_and(|name| {
+                            name.starts_with(&format!("{SERVICE_PREFIX} {scope} "))
+                        })
+                }),
+            "fleet {domain} has unpinned shared objects that require operator verification"
+        );
+    }
+    if let Some((id, record)) = member {
+        remove_registration(api, &id, &record).await?;
+    }
+    Ok(())
+}
+
+fn is_registration_candidate(row: &Value, matches_record: impl Fn(&Value) -> bool) -> bool {
+    row["description"]
+        .as_str()
+        .and_then(|description| description.strip_prefix(RECORD_PREFIX))
+        .and_then(|record| serde_json::from_str::<Value>(record).ok())
+        .as_ref()
+        .is_some_and(matches_record)
+}
+
+fn own_registration(catalog: &Value, watcher: &str) -> Result<Option<(String, Registration)>> {
+    let suffix = format!("-{watcher}");
+    let mut own = None;
+    for row in rows(catalog)? {
+        if row["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with(MEMBER_PREFIX) && name.ends_with(&suffix))
+            || is_registration_candidate(row, |record| record["watcher"] == watcher)
+        {
+            let record = decode_member(row)?.context("unverified fleet registration ownership")?;
+            if record.watcher == watcher {
+                ensure!(
+                    own.is_none(),
+                    "duplicate fleet registration for this watcher"
+                );
+                own = Some((remote_id(row)?.to_owned(), record));
+            }
+        }
+    }
+    Ok(own)
+}
+
+fn has_other_registrations(catalog: &Value, domain: &str, watcher: &str) -> Result<bool> {
+    let prefix = format!("{MEMBER_PREFIX}{}-", fleet_scope(domain));
+    for row in rows(catalog)? {
+        if row["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with(&prefix))
+            || is_registration_candidate(row, |record| record["domain"] == domain)
+        {
+            let record = decode_member(row)?.context("unverified member of this fleet")?;
+            if record.watcher != watcher {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+async fn confirm_sole_registration(
+    api: &dyn NetBirdApi,
+    domain: &str,
+    watcher: &str,
+    expected: Option<&(String, Registration)>,
+) -> Result<()> {
+    let catalog = api.request(Method::GET, NETWORKS, None).await?;
+    ensure!(
+        own_registration(&catalog, watcher)?.as_ref() == expected
+            && !has_other_registrations(&catalog, domain, watcher)?,
+        "fleet membership changed during cleanup"
+    );
+    Ok(())
+}
+
+async fn remove_registration(api: &dyn NetBirdApi, id: &str, record: &Registration) -> Result<()> {
+    let path = format!("{NETWORKS}/{id}");
+    if let Some(network) = optional_item(api, &path).await? {
+        ensure!(
+            remote_id(&network)? == id && decode_member(&network)?.as_ref() == Some(record),
+            "fleet registration changed during cleanup"
+        );
+        delete_item(api, &path).await?;
+    }
+    Ok(())
+}
+
+async fn optional_item(api: &dyn NetBirdApi, path: &str) -> Result<Option<Value>> {
+    match api.request(Method::GET, path, None).await {
+        Ok(item) => Ok(Some(item)),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn delete_item(api: &dyn NetBirdApi, path: &str) -> Result<()> {
+    match api.request(Method::DELETE, path, None).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.is_not_found() => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("cannot remove fleet object {path}")),
+    }
+}
+
+async fn named_object(
+    api: &dyn NetBirdApi,
+    collection: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let catalog = api.request(Method::GET, collection, None).await?;
+    let mut matching = rows(&catalog)?.iter().filter(|row| row["name"] == name);
+    let id = matching
+        .next()
+        .map(remote_id)
+        .transpose()?
+        .map(str::to_owned);
+    ensure!(
+        matching.next().is_none(),
+        "fleet object name is ambiguous in {collection}"
+    );
+    Ok(id)
+}
+
+async fn cleanup_status_objects(
+    api: &dyn NetBirdApi,
+    domain: &str,
+    watcher: &str,
+    member: Option<&(String, Registration)>,
+    peer: &str,
+    group: Option<String>,
+    policy: Option<String>,
+) -> Result<()> {
+    let Some(group) = group else {
+        ensure!(
+            policy.is_none(),
+            "fleet policy has no verifiable status group"
+        );
+        return Ok(());
+    };
+    let scope = fleet_scope(domain);
+    let name = format!("netbird-watcher-fleet-{scope}");
+    let group_path = format!("{GROUPS}/{group}");
+    let Some(current) = optional_item(api, &group_path).await? else {
+        ensure!(
+            policy.is_none(),
+            "fleet policy has no verifiable status group"
+        );
+        return Ok(());
+    };
+    confirm_cleanup_group(&current, &group, &name, peer, policy.is_some())?;
+    let mut verified_policy = false;
+    if let Some(policy) = &policy {
+        let policy_path = format!("{POLICIES}/{policy}");
+        if let Some(current) = optional_item(api, &policy_path).await? {
+            ensure!(
+                remote_id(&current)? == policy && is_status_policy(&current, &name, &scope, &group),
+                "fleet status policy contains different settings or foreign dependencies"
+            );
+            confirm_sole_registration(api, domain, watcher, member).await?;
+            delete_item(api, &policy_path).await?;
+            verified_policy = true;
+        } else {
+            confirm_cleanup_group(&current, &group, &name, peer, false)?;
+        }
+    }
+    if let Some(current) = optional_item(api, &group_path).await? {
+        confirm_cleanup_group(&current, &group, &name, peer, verified_policy)?;
+        confirm_sole_registration(api, domain, watcher, member).await?;
+        // NetBird rejects deletion of a group still used by a router, service, policy or other objects.
+        delete_item(api, &group_path).await?;
+    }
+    Ok(())
+}
+
+fn confirm_cleanup_group(
+    value: &Value,
+    id: &str,
+    name: &str,
+    peer: &str,
+    policy_known: bool,
+) -> Result<()> {
+    let peers = value["peers"]
+        .as_array()
+        .context("missing fleet group peers")?;
+    ensure!(
+        remote_id(value)? == id
+            && value["name"] == name
+            && value["issued"] == "api"
+            && value["resources_count"] == 0
+            && empty_field(value, "resources")
+            && ((peers.is_empty() && policy_known)
+                || matches!(peers.as_slice(), [item]
+                if item.as_str().or_else(|| item["id"].as_str()) == Some(peer))),
+        "fleet status group has foreign or unverifiable membership"
+    );
+    Ok(())
+}
+
+fn is_status_policy(value: &Value, name: &str, scope: &str, group: &str) -> bool {
+    value["name"] == name
+        && value["description"] == format!("netbird-watcher/fleet-status/v1 {scope}")
+        && value["enabled"] == true
+        && empty_field(value, "source_posture_checks")
+        && value["rules"].as_array().is_some_and(|rules| {
+            matches!(rules.as_slice(), [rule] if rule["name"] == name
+                && rule["enabled"] == true && rule["action"] == "accept"
+                && rule["bidirectional"] == true && rule["protocol"] == "tcp"
+                && rule["ports"] == json!([CONTROL_PORT.to_string()])
+                && rule["sourceResource"].is_null() && rule["destinationResource"].is_null()
+                && rule["authorized_groups"].is_null()
+                && (rule["port_ranges"].is_null() || empty_field(rule,"port_ranges"))
+                && ["sources", "destinations"].iter().all(|key| rule[key].as_array().is_some_and(|items| {
+                    matches!(items.as_slice(), [item] if item["id"] == group)
+                })))
+        })
+}
+
 pub(super) async fn establish(
     api: &dyn NetBirdApi,
     store: &Store,
@@ -606,6 +898,160 @@ mod tests {
             fingerprint: "ae".repeat(32),
             dashboard_port: 8080,
         }
+    }
+
+    #[derive(Default)]
+    struct CleanupCatalog {
+        objects: Mutex<BTreeMap<String, Value>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    impl CleanupCatalog {
+        fn insert(&self, collection: &str, id: &str, mut object: Value) {
+            object["id"] = json!(id);
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(format!("{collection}/{id}"), object);
+        }
+
+        fn register(&self, id: &str, registration: &Registration) {
+            let mut object = member_body(registration).unwrap();
+            for property in ["routers", "resources", "policies"] {
+                object[property] = json!([]);
+            }
+            self.insert(NETWORKS, id, object);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl NetBirdApi for CleanupCatalog {
+        async fn request(
+            &self,
+            method: Method,
+            path: &str,
+            body: Option<Value>,
+        ) -> Result<Value, crate::netbird::ApiError> {
+            assert!(body.is_none());
+            let mut objects = self.objects.lock().unwrap();
+            if method == Method::GET && [NETWORKS, GROUPS, POLICIES, SERVICES].contains(&path) {
+                let values: Vec<_> = objects
+                    .iter()
+                    .filter(|(item, _)| item.starts_with(&format!("{path}/")))
+                    .map(|(_, object)| object)
+                    .collect();
+                return Ok(json!(values));
+            }
+            let object = match method {
+                Method::GET => objects.get(path).cloned(),
+                Method::DELETE => {
+                    self.deleted.lock().unwrap().push(path.into());
+                    objects.remove(path).map(|_| Value::Null)
+                }
+                _ => panic!("unexpected fleet cleanup method {method}"),
+            };
+            object.ok_or(crate::netbird::ApiError::Http {
+                code: 404,
+                ambiguous: false,
+                retry_after: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_removes_only_the_local_registration_in_a_shared_fleet() {
+        let config = registration("fleet.example.org");
+        let api = CleanupCatalog::default();
+        api.register("own-member", &config);
+        api.register(
+            "other-member",
+            &Registration {
+                watcher: "second".into(),
+                peer: "peer-other".into(),
+                fingerprint: "af".repeat(32),
+                ..config.clone()
+            },
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path().to_owned()).await.unwrap();
+        assert!(
+            cleanup_instance(&api, &store, &config.watcher, Some("wrong-peer"), None)
+                .await
+                .is_err()
+        );
+        assert!(api.deleted.lock().unwrap().is_empty());
+        cleanup_instance(&api, &store, &config.watcher, Some(&config.peer), None)
+            .await
+            .unwrap();
+        assert_eq!(*api.deleted.lock().unwrap(), ["/api/networks/own-member"]);
+        assert!(
+            api.objects
+                .lock()
+                .unwrap()
+                .contains_key("/api/networks/other-member")
+        );
+    }
+
+    #[tokio::test]
+    async fn sole_pinned_fleet_cleanup_is_retryable_without_its_registration() {
+        let own = registration("fleet.example.org");
+        let config = DashboardConfig {
+            domain: own.domain.clone(),
+            port: own.dashboard_port,
+            auth: crate::config::AuthConfig::Sso(BTreeSet::new()),
+        };
+        let scope = fleet_scope(&config.domain);
+        let voters = vec![own.watcher.clone()];
+        let name = marker(&scope, &voters);
+        let group = format!("netbird-watcher-fleet-{scope}");
+        let api = CleanupCatalog::default();
+        let mut service = service_body(&config, &name, &own.peer, &"ab".repeat(32), true).unwrap();
+        service["proxy_cluster"] = json!("proxy.example.org");
+        api.insert(SERVICES, "shared-service", service);
+        api.insert(GROUPS, "status-group", json!({
+            "name": group, "issued": "api", "peers": [{"id": own.peer}], "resources": [], "resources_count": 0
+        }));
+        api.insert(POLICIES, "status-policy", json!({
+            "name": group, "description": format!("netbird-watcher/fleet-status/v1 {scope}"),
+            "enabled": true, "source_posture_checks": null,
+            "rules": [{
+                "name": group, "enabled": true, "action": "accept", "bidirectional": true, "protocol": "tcp",
+                "ports": [CONTROL_PORT.to_string()], "sources": [{"id": "status-group"}], "destinations": [{"id": "status-group"}]
+            }]
+        }));
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(directory.path().to_owned()).await.unwrap();
+        assert!(
+            cleanup_instance(&api, &store, &own.watcher, Some(&own.peer), Some(&config))
+                .await
+                .is_err()
+        );
+        assert!(api.deleted.lock().unwrap().is_empty());
+        store
+            .pin_fleet_anchor(
+                &config.domain,
+                &FleetAnchor {
+                    service_id: "shared-service".into(),
+                    cluster: "proxy.example.org".into(),
+                    voters,
+                },
+            )
+            .await
+            .unwrap();
+        for peer in [Some(own.peer.as_str()), None] {
+            cleanup_instance(&api, &store, &own.watcher, peer, Some(&config))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *api.deleted.lock().unwrap(),
+            [
+                "/api/reverse-proxies/services/shared-service",
+                "/api/policies/status-policy",
+                "/api/groups/status-group"
+            ]
+        );
+        assert!(api.objects.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

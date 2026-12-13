@@ -34,7 +34,7 @@ name: netbird-watcher
 
 services:
   watcher:
-    image: "${WATCHER_IMAGE:-ghcr.io/scartzz/netbird-watcher:0.2.0}"
+    image: "${WATCHER_IMAGE:-ghcr.io/scartzz/netbird-watcher:0.2.1}"
     restart: unless-stopped
     stop_grace_period: 30s
     read_only: true

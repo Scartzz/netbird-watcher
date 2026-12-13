@@ -1,6 +1,6 @@
 use crate::{
     agent::{Agent, AgentConfig, AgentStatus},
-    config::Config,
+    config::{Config, DEFAULT_WATCHER_STATE_DIR},
     docker::{Container, DockerClient, DockerInventory},
     error_page::{ErrorPage, ErrorPages},
     fleet::{CONTROL_PORT, FleetRuntime},
@@ -80,7 +80,7 @@ pub async fn run(config: &Config, api: &dyn NetBirdApi) -> Result<()> {
     } else if state.peer_id.is_some() {
         ensure!(
             tokio::fs::try_exists(config.agent_dir.join("config.json")).await?,
-            "watcher ownership expects the paired NetBird agent identity volume"
+            "watcher ownership expects the matching NetBird agent profile"
         );
     }
     let cancel = CancellationToken::new();
@@ -1348,7 +1348,7 @@ async fn start_local_status(
 pub async fn status(ready: bool) -> Result<()> {
     let dir = PathBuf::from(
         std::env::var_os("NETBIRD_WATCHER_STATE_DIR")
-            .unwrap_or_else(|| "/var/lib/netbird-watcher".into()),
+            .unwrap_or_else(|| DEFAULT_WATCHER_STATE_DIR.into()),
     );
     let info = read_local_status(&dir.join(STATUS_SOCKET)).await?;
     println!("{}", serde_json::to_string_pretty(&info)?);

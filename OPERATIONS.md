@@ -22,9 +22,9 @@ Use comma-separated values for lists. The Watcher normalizes domains as ASCII DN
 | `DASHBOARD_AUTH_MODE` | Defaults to `netbird-only` for access by NetBird peers. Set `sso` to enable NetBird SSO. |
 | `DASHBOARD_AUTH_GROUP_IDS` | Empty list. The `netbird-only` mode requires at least one peer group ID. User group IDs are optional in `sso` mode. With an empty SSO group filter, any user authorized for the NetBird account can access the dashboard after signing in. |
 | `LOG_FORMAT`, `LOG_LEVEL` | `text`, `info`. Use `json` for structured lines that log collectors can read. |
-| `NETBIRD_WATCHER_STATE_DIR`, `NETBIRD_AGENT_STATE_DIR`, `NETBIRD_BINARY` | Optional paths. The container image uses `/var/lib/netbird-watcher`, `/var/lib/netbird`, and `/usr/local/bin/netbird`. |
+| `NETBIRD_WATCHER_STATE_DIR`, `NETBIRD_AGENT_STATE_DIR`, `NETBIRD_BINARY` | Optional paths. The container image uses `/var/lib/netbird/watcher`, `/var/lib/netbird`, and `/usr/local/bin/netbird`. |
 
-The Compose example mounts `/var/run/docker.sock`. The Watcher image starts as UID 0 to open the root-owned socket on a standard Linux Docker host. Both state volumes must be writable by UID 0. When using a separate Docker API endpoint, omit the local socket mount. [Compose example](examples/README.md)
+The Compose example mounts `/var/run/docker.sock`. The Watcher image starts as UID 0 to open the root-owned socket on a standard Linux Docker host. The state volume must be writable by UID 0. When using a separate Docker API endpoint, omit the local socket mount. [Compose example](examples/README.md)
 
 The first time it successfully verifies the account, the Watcher generates an installation ID and saves it in SQLite. The same state volume preserves the ID across redeployments. The Watcher identifies its own container using the default Docker hostname and the role label on the image. [Fleet state and ownership](FLEET.md#addressing-and-ownership)
 
@@ -49,7 +49,11 @@ environment:
 
 The Watcher saves the one-time setup key in SQLite before using it. The key is valid for 24 hours, and only the embedded agent's registration call receives its value. If the NetBird API confirms that the key has been deleted or is invalid, the Watcher first checks whether the expected peer has already registered. It requests a replacement key if registration is still pending. After verifying the peer identity, it removes the plaintext key from state. Reconnects use the stored agent identity. [NetBird Setup Keys API](https://docs.netbird.io/api/resources/setup-keys)
 
-The container stores the agent configuration under `/var/lib/netbird` and Watcher data under `/var/lib/netbird-watcher` in separate named volumes. The local status service uses a Unix socket with restricted permissions in the Watcher volume.
+The Compose example mounts one persistent volume at `/var/lib/netbird`. The NetBird agent stores its state at the root of this volume. The Watcher stores its SQLite database, dashboard credentials, and local Unix sockets under `/var/lib/netbird/watcher`.
+
+### Consolidate existing state volumes
+
+If your installation uses a separate `watcher-state` volume, stop the Watcher and retain the existing `agent-state` volume. Copy the contents of `watcher-state` into the `watcher/` subdirectory of `agent-state`, preserving file permissions. Start the updated Compose service with that same `agent-state` volume. Keep the original `watcher-state` volume as a backup until you verify that the Watcher resumes with the same installation ID and peer.
 
 ## Routing with environment variables
 
@@ -221,13 +225,13 @@ docker compose exec watcher netbird-watcher cleanup --full
 docker compose exec watcher netbird-watcher cleanup --full --apply
 ```
 
-The live command pauses reconciliation and stops the embedded agent before removing anything. The container stays running with reconciliation paused until its next restart. Run the same command again to retry an incomplete cleanup. For a stopped Watcher, use `docker compose run --rm --no-deps watcher cleanup --full --apply` with its original state volumes, Docker endpoint, and NetBird account.
+The live command pauses reconciliation and stops the embedded agent before removing anything. The container stays running with reconciliation paused until its next restart. Run the same command again to retry an incomplete cleanup. For a stopped Watcher, use `docker compose run --rm --no-deps watcher cleanup --full --apply` with its original state volume, Docker endpoint, and NetBird account.
 
 The command withdraws the instance's proxy services and removes its host resources and router. It disconnects running and stopped containers from the Watcher's managed `netbird-ingress` bridge, then deletes the bridge. It releases the empty NetBird Network or subnet reservation and removes the instance's fleet registration, generated setup keys, and embedded peer. The Docker operation needs permission to inspect containers and networks, disconnect endpoints, and remove the bridge. [NetBird peers API](https://docs.netbird.io/api/resources/peers#delete-a-peer)
 
 The command uses the recorded ownership and leaves routes owned by other Watchers or managed directly in NetBird in place. A dashboard shared by an active fleet can keep running on the remaining Watchers if they retain their voting majority. If the retiring peer still serves the shared dashboard, rerun cleanup once the fleet moves that service to another peer. The last registered Watcher can remove the fleet service and dedicated group and policy when their saved ownership and current target match. Use the original dashboard domain and access settings. [Fleet election and failover](FLEET.md#election-and-failover)
 
-Keep the state volumes if the command reports a conflict or incomplete teardown. Resolve the reported dependencies and rerun `cleanup --full --apply`. A create operation with an unconfirmed ID must be resolved before teardown to protect objects with uncertain ownership. A successful full cleanup clears local ownership, dashboard credentials, and the embedded agent profile. The next restart enrolls a fresh Watcher and reconciles the configured routes. For a permanent uninstall of a dedicated Watcher project, use `docker compose down --volumes` after cleanup succeeds.
+Keep the state volume if the command reports a conflict or incomplete teardown. Resolve the reported dependencies and rerun `cleanup --full --apply`. A create operation with an unconfirmed ID must be resolved before teardown to protect objects with uncertain ownership. A successful full cleanup clears local ownership, dashboard credentials, and the embedded agent profile. The next restart enrolls a fresh Watcher and reconciles the configured routes. For a permanent uninstall of a dedicated Watcher project, use `docker compose down --volumes` after cleanup succeeds.
 
 ## Manual changes in NetBird
 

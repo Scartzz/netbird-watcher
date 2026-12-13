@@ -412,7 +412,7 @@ async fn apply_cleanup(
                     .pending
                     .values()
                     .all(|op| op.object == Object::Network),
-            "proxy, host resource or router cleanup is incomplete. Keep both state volumes and retry"
+            "proxy, host resource or router cleanup is incomplete. Keep the saved state and retry"
         );
         if let Some((docker, plan)) = docker_cleanup {
             docker.remove_managed_bridge(&plan).await?;
@@ -436,7 +436,7 @@ async fn apply_cleanup(
     if full {
         ensure!(
             failures.is_empty() && reconciler.state.pending.is_empty(),
-            "NetBird infrastructure cleanup is incomplete. Keep both state volumes and retry"
+            "NetBird infrastructure cleanup is incomplete. Keep the saved state and retry"
         );
         crate::fleet::cleanup_instance(
             api,

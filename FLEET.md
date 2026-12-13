@@ -22,7 +22,7 @@ Bridge setup and container attachment use the Docker API. Direct access to the D
 
 | What must be unique | Rule |
 |---|---|
-| Watcher and peer | Each instance generates its own ID. The derived peer name and NetBird Network belong to that installation. Back up the volumes and transfer them to a replacement for the same installation only after stopping the old Watcher. New installations get new volumes. |
+| Watcher and peer | Each instance generates its own ID. The derived peer name and NetBird Network belong to that installation. Back up the state volume and transfer it to a replacement for the same installation only after stopping the old Watcher. Each new installation gets its own volume. |
 | Docker IPv4 | Each instance reserves its own bridge subnet in the NetBird account and binds it to the verified Docker bridge ID. It uses the saved range after restarts. |
 | Apps | Each hostname belongs to one installation. The route declaration on the target container sets the name. If each Watcher has a delegated zone, the installation's app hostnames belong in that zone. [Routing reference](TRAEFIK-COMPATIBILITY.md) |
 | Dashboard | Watchers with the same `DASHBOARD_DOMAIN` form one fleet. Each domain has one NetBird proxy service. |

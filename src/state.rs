@@ -798,6 +798,34 @@ mod tests {
         assert!(agent.path().join("profiles.v1/unknown.json").is_file());
     }
 
+    #[tokio::test]
+    async fn reset_clears_the_agent_and_watcher_state_in_a_shared_volume() {
+        let volume = tempfile::tempdir().unwrap();
+        let watcher_dir = volume.path().join("watcher");
+        let (store, _) = Store::open(watcher_dir.clone()).await.unwrap();
+        store
+            .save(&State {
+                peer_id: Some("example-peer".into()),
+                ..State::default()
+            })
+            .await
+            .unwrap();
+        let profile = volume.path().join("config.json");
+        fs::write(&profile, b"fixture").unwrap();
+        let dashboard = watcher_dir.join("dashboard.secret");
+        fs::write(&dashboard, b"fixture").unwrap();
+
+        store.reset_instance(volume.path()).await.unwrap();
+
+        assert!(!profile.exists());
+        assert!(!dashboard.exists());
+        assert_eq!(
+            Store::inspect(&watcher_dir).await.unwrap(),
+            State::default()
+        );
+        assert!(Store::open(watcher_dir).await.is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn reset_rejects_an_agent_directory_symlink_without_clearing_state() {

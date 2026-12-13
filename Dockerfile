@@ -25,7 +25,7 @@ LABEL org.opencontainers.image.title="NetBird Watcher" \
 
 USER 0:0
 RUN apk add --no-cache tini \
-    && install -d -m 0750 -o 0 -g 0 /var/lib/netbird-watcher \
+    && install -d -m 0750 -o 0 -g 0 /var/lib/netbird/watcher \
     && chown 0:0 /var/lib/netbird \
     && chmod 0750 /var/lib/netbird
 COPY --from=build /workspace/target/release/netbird-watcher /usr/local/bin/netbird-watcher

@@ -21,9 +21,9 @@ environment:
 
 For a standalone Coolify database, set the runtime variables on the database resource. [Variable encoding and database example](../OPERATIONS.md#routing-with-environment-variables)
 
-The Watcher stores its automatically assigned installation ID in the `watcher-state` volume. The example uses Docker's default hostname to identify the running Watcher container.
+The `agent-state` volume holds the NetBird agent profile and the Watcher's SQLite database. The Watcher stores its installation ID under `/var/lib/netbird/watcher` and uses Docker's default hostname to identify the running container. [Existing installations](../OPERATIONS.md#consolidate-existing-state-volumes)
 
-Set `NETBIRD_API_TOKEN` to the service account's PAT in your deployment environment. For local Compose commands you can export it from your current shell. The Watcher generates a one-time setup key through the NetBird API for initial enrollment and stores it in `watcher-state` until it confirms the peer.
+Set `NETBIRD_API_TOKEN` to the service account's PAT in your deployment environment. For local Compose commands you can export it from your current shell. The Watcher generates a one-time setup key through the NetBird API for initial enrollment and stores it in SQLite until it confirms the peer.
 
 The example mounts the local Docker socket at `/var/run/docker.sock`. On a standard Linux Docker host, the Watcher opens it as UID 0. Access to the Docker API through this socket carries host privileges. To use a filtered Docker endpoint, set `DOCKER_HOST` to that endpoint and remove the socket mount from the Watcher Compose file. [Required Docker operations](../OPERATIONS.md)
 
@@ -36,7 +36,7 @@ docker compose -f compose.watcher.yaml exec watcher netbird-watcher status
 docker compose -f compose.app.yaml up -d
 ```
 
-Open the public demo domain in a browser. To remove the demo application, run `docker compose -f compose.app.yaml down`. The running Watcher reconciles the application's routes. Back up both Watcher volumes together to preserve the NetBird identity and ownership records. For permanent removal, follow the cleanup procedure. [Operational commands](../OPERATIONS.md#operational-commands)
+Open the public demo domain in a browser. To remove the demo application, run `docker compose -f compose.app.yaml down`. The running Watcher reconciles the application's routes. Back up the `agent-state` volume to preserve the NetBird identity and ownership records. For permanent removal, follow the cleanup procedure. [Operational commands](../OPERATIONS.md#operational-commands)
 
 The container health check uses `status` to confirm that the local process responds. Use `status --ready` for an exit code that also reflects routing readiness.
 

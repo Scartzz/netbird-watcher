@@ -43,13 +43,13 @@ services:
     environment:
       NETBIRD_MANAGEMENT_URL: "https://netbird.example.org"
       NETBIRD_API_TOKEN: "${NETBIRD_API_TOKEN:?set NETBIRD_API_TOKEN}"
+      NETBIRD_WATCHER_STATE_DIR: "/var/lib/netbird/watcher"
       # DASHBOARD_DOMAIN: "fleet.proxy.example.org"
       # DASHBOARD_AUTH_MODE: "sso"
       LOG_FORMAT: "json"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - agent-state:/var/lib/netbird
-      - watcher-state:/var/lib/netbird-watcher
     healthcheck:
       test: ["CMD", "/usr/local/bin/netbird-watcher", "status"]
       interval: 30s
@@ -63,7 +63,6 @@ services:
 
 volumes:
   agent-state:
-  watcher-state:
 ```
 
 In the directory containing `compose.yaml`, export your NetBird service account’s PAT and start the Watcher.

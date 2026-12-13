@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, env, fmt, net::IpAddr, path::PathBuf};
 use url::Url;
 
+pub(crate) const DEFAULT_WATCHER_STATE_DIR: &str = "/var/lib/netbird/watcher";
+
 #[derive(Clone)]
 pub struct Config {
     pub docker_host: String,
@@ -292,7 +294,7 @@ impl Config {
                 basic_auth_key,
             },
             dashboard,
-            state_dir: var("NETBIRD_WATCHER_STATE_DIR", "/var/lib/netbird-watcher").into(),
+            state_dir: var("NETBIRD_WATCHER_STATE_DIR", DEFAULT_WATCHER_STATE_DIR).into(),
             agent_dir: var("NETBIRD_AGENT_STATE_DIR", "/var/lib/netbird").into(),
             agent_bin: var("NETBIRD_BINARY", "/usr/local/bin/netbird").into(),
         })
@@ -466,6 +468,18 @@ mod tests {
         })
         .unwrap();
         assert!(missing.token().is_err());
+    }
+
+    #[test]
+    fn state_paths_share_one_volume_by_default() {
+        let config = Config::from_lookup(|_| None).unwrap();
+        assert_eq!(config.agent_dir, PathBuf::from("/var/lib/netbird"));
+        assert_eq!(config.state_dir, config.agent_dir.join("watcher"));
+        let custom = Config::from_lookup(|name| {
+            (name == "NETBIRD_WATCHER_STATE_DIR").then(|| "/custom/watcher-state".into())
+        })
+        .unwrap();
+        assert_eq!(custom.state_dir, PathBuf::from("/custom/watcher-state"));
     }
 
     #[test]
